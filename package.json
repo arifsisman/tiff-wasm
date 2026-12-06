@@ -3,7 +3,6 @@
   "version": "0.1.0",
   "description": "Read, write, merge and split TIFF files in browsers, Web Workers and Node: Rust/WebAssembly core with CCITT G3/G4 fax, LZW, Deflate, PackBits, JPEG, palette and multi-page support.",
   "license": "MIT",
-  "private": true,
   "type": "module",
   "module": "./js/index.js",
   "types": "./js/index.d.ts",
@@ -30,6 +29,14 @@
   ],
   "engines": {
     "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arifsisman/tiff-wasm.git"
+  },
+  "homepage": "https://github.com/arifsisman/tiff-wasm#readme",
+  "bugs": {
+    "url": "https://github.com/arifsisman/tiff-wasm/issues"
   },
   "keywords": [
     "tiff",

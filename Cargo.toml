@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "TIFF decoder for the browser: pure Rust compiled to WebAssembly (CCITT G3/G4, LZW, Deflate, PackBits, JPEG, multi-page)"
 license = "MIT"
-repository = "https://github.com/OWNER/tiff-wasm"
+repository = "https://github.com/arifsisman/tiff-wasm"
 publish = false
 
 [lib]
