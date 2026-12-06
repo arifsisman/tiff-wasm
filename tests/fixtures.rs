@@ -9,7 +9,9 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use tiff::decoder::{Decoder, DecodingResult};
-use tiff_wasm::TiffFile;
+use tiff_wasm::{DecodeOptions, Orientation, TiffFile};
+
+const LIBTIFF: DecodeOptions = DecodeOptions { region: None, orientation: Orientation::Libtiff };
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -45,7 +47,7 @@ fn check(name: &str) -> Result<(), String> {
     order.push(0);
     for page in order {
         let (w, h, want) = &expected[page as usize];
-        let got = file.decode(page).map_err(|e| format!("page {page}: {e}"))?;
+        let got = file.decode_with(page, &LIBTIFF).map_err(|e| format!("page {page}: {e}"))?;
         if (got.width, got.height) != (*w, *h) {
             return Err(format!("page {page}: size {}x{}, expected {w}x{h}", got.width, got.height));
         }
@@ -61,6 +63,9 @@ fn check(name: &str) -> Result<(), String> {
         }
         // JPEG pages: tolerance for the IDCT and colour conversion rounding of the two JPEG decoders.
         let lossy = name.contains("jpeg") || (name == "multipage.tif" && page == 2);
+        // Colour conversions LibTIFF computes with lookup tables: our float arithmetic rounds a few pixels apart.
+        let converted = ["cielab", "logluv", "ycbcr-subsampled"].iter().any(|p| name.starts_with(p));
+        let old_jpeg = name.starts_with("ojpeg");
         let premultiplied = name.starts_with("rgba8");
         let (mut max, mut sum) = (0u32, 0u64);
         for (a, b) in rgba.iter().zip(want) {
@@ -69,7 +74,14 @@ fn check(name: &str) -> Result<(), String> {
             sum += d as u64;
         }
         let mean = sum as f64 / rgba.len() as f64;
-        let ok = if lossy { mean < 1.5 && max <= 48 } else if premultiplied { max <= 1 } else { max == 0 };
+        let ok = if old_jpeg {
+            // libjpeg's fancy chroma upsampling against zune-jpeg's, on sharp colour edges.
+            mean < 1.5 && max <= 96
+        } else if converted {
+            mean < 0.05 && max <= 16
+        } else if lossy {
+            mean < 1.5 && max <= 48
+        } else if premultiplied { max <= 1 } else { max == 0 };
         if !ok {
             let first = rgba.iter().zip(want).position(|(a, b)| a != b).unwrap_or(0);
             return Err(format!(

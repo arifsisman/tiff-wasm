@@ -189,11 +189,19 @@ const variants = [
 	['palette8-packbits.tif', 'palette8.tif', ['-c', 'packbits']],
 	['palette8-deflate.tif', 'palette8.tif', ['-c', 'zip', '-r', '9']],
 	['palette4-packbits.tif', 'palette4.tif', ['-c', 'packbits']],
+	['rgb8-zstd-predictor.tif', 'rgb8.tif', ['-c', 'zstd:2']],
+	['gray8-lzma.tif', 'gray8.tif', ['-c', 'lzma']],
+	['rgb16-bigendian-lzw-predictor.tif', 'rgb16.tif', ['-c', 'lzw:2', '-B']],
+	['gray16-bigendian-none.tif', 'gray16.tif', ['-c', 'none', '-B']],
+	['rgb8-tiled-jpeg.tif', 'rgb8.tif', ['-c', 'jpeg:90', '-t', '-w', '64', '-l', '64']],
+	['bilevel-tiled-g4.tif', 'bilevel-miniswhite.tif', ['-c', 'g4', '-t', '-w', '64', '-l', '64']],
+	['palette8-tiled-lzw.tif', 'palette8.tif', ['-c', 'lzw', '-t', '-w', '32', '-l', '48']],
+	['rgba8-planar-tiled-zstd.tif', 'rgba8.tif', ['-c', 'zstd', '-p', 'separate', '-t', '-w', '48', '-l', '32']],
 ];
 for (const [to, from, args] of variants) tiffcp(args, from, to);
 
 // Orientation tags (libtiff's RGBA reader flips 2-4; 5-8 are read as their non-transposed pair).
-for (const o of [2, 3, 4, 6, 8]) {
+for (const o of [2, 3, 4, 5, 6, 7, 8]) {
 	tiffcp(['-c', 'lzw'], 'rgb8.tif', `rgb8-orientation${o}.tif`);
 	execFileSync('tiffset', ['-s', '274', String(o), join(out, `rgb8-orientation${o}.tif`)]);
 }
@@ -201,6 +209,8 @@ for (const o of [2, 3, 4, 6, 8]) {
 // A scanned-document-like multi-page file: fax, gray, colour JPEG and palette pages.
 execFileSync('tiffcp', ['bilevel-g4.tif', 'gray8-lzw.tif', 'rgb8-jpeg-ycbcr.tif', 'palette8-lzw.tif', 'bilevel-g3-2d.tif', 'multipage.tif'].map(f => join(out, f)));
 
+// Hand-built files for what tiffcp cannot write (old-style JPEG, CIELab, LogLuv, SubIFDs, WebP...).
+await import('./make-fixtures-extra.mjs').then(m => m.extra({ out, base, W, H, rgb8, gray8, bilevel, gray, rgb }));
 rmSync(base, { recursive: true });
 
 // Expected RGBA from libtiff (TIFFReadRGBAImage, top-left), every page.

@@ -1,8 +1,8 @@
 [package]
 name = "tiff-wasm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "TIFF decoder for the browser: pure Rust compiled to WebAssembly (CCITT G3/G4, LZW, Deflate, PackBits, JPEG, multi-page)"
+description = "Read, write, merge and split TIFF files in browsers and Node: Rust compiled to WebAssembly"
 license = "MIT"
 repository = "https://github.com/arifsisman/tiff-wasm"
 publish = false
@@ -12,20 +12,31 @@ name = "tiff_wasm"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# The `fax` feature of `tiff` is off: every CCITT page goes through src/ccitt.rs (G3 too, which `tiff` lacks).
-tiff = { version = "0.11.3", default-features = false, features = ["deflate", "lzw"] }
 fax = "0.3.0"
 weezl = "0.1.10"
 flate2 = "1.0.20"
 wasm-bindgen = "0.2"
 js-sys = "0.3"
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"], optional = true }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"], optional = true }
+lzma-rs = { version = "0.3.0", optional = true }
+image-webp = { version = "0.2.5", optional = true }
+jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+# Reads the libtiff reference images in the tests.
+tiff = { version = "0.11.3", default-features = false, features = ["deflate", "lzw"] }
 
 [features]
-default = ["jpeg", "encode"]
-# JPEG-in-TIFF decoding (zune-jpeg).
-jpeg = ["tiff/jpeg"]
+default = ["jpeg", "zstd", "lzma", "webp", "encode", "jpeg-encode"]
+# JPEG-in-TIFF decoding, new and old style (zune-jpeg).
+jpeg = ["dep:zune-jpeg"]
+zstd = ["dep:ruzstd"]
+lzma = ["dep:lzma-rs"]
+webp = ["dep:image-webp"]
 # Writing: merge / split / encode (TiffEncoder).
 encode = []
+jpeg-encode = ["encode", "dep:jpeg-encoder"]
 
 [profile.release]
 opt-level = 3
