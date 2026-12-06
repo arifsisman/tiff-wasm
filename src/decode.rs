@@ -86,23 +86,140 @@ impl TiffFile {
 
         let mut rgba = if matches!(compression, 2..=4) || photometric == Some(3) {
             crate::raw::decode(&mut self.decoder, width, height, compression, photometric, fill_order)?
-        } else if fill_order == 2 {
-            self.decode_bit_reversed(page, width, height)?
         } else {
-            let color = self.decoder.colortype().map_err(err)?;
-            let planar = self.tag(Tag::PlanarConfiguration)?.unwrap_or(1) == 2;
-            let image = read_all_planes(&mut self.decoder)?;
-            to_rgba(color, interleave(image, planar, color), width, height)?
+            let (color, image) = self.read_generic(page, fill_order)?;
+            to_rgba(color, image, width, height)?
         };
         orient(&mut rgba, width, height, orientation);
         Ok(Page { width, height, rgba })
     }
+
+    /// Samples of a page the way image-js `tiff` returns them in `ifd.data`: chunky, one element per sample, in
+    /// stored row order (Orientation is not applied). 1, 2 and 4-bit samples get a byte each; WhiteIsZero is
+    /// inverted (0 is black); palette pages give indices; associated alpha is divided out; JPEG YCbCr is given as RGB.
+    pub fn decode_samples(&mut self, page: u32) -> Result<Samples> {
+        self.select(page)?;
+        let (width, height) = self.page_size(page)?;
+        let compression = self.tag(Tag::Compression)?.unwrap_or(1);
+        let photometric = self.tag(Tag::PhotometricInterpretation)?;
+        let fill_order = self.tag(Tag::FillOrder)?.unwrap_or(1);
+
+        if matches!(compression, 2..=4) || photometric == Some(3) {
+            let packed = crate::raw::read_packed(&mut self.decoder, width, height, compression, photometric, fill_order)?;
+            return Ok(Samples::U8(unpack(&packed.data, width, height, 1, packed.bits, packed.photometric == 0)));
+        }
+
+        let (color, image) = self.read_generic(page, fill_order)?;
+        let associated_alpha = self
+            .decoder
+            .find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)
+            .map_err(err)?
+            .is_some_and(|v| v.first() == Some(&1));
+        let channels = color.num_samples() as usize;
+        Ok(match (color, image) {
+            // The tiff crate has already inverted WhiteIsZero.
+            (ColorType::Gray(bits @ (1 | 2 | 4)) | ColorType::GrayA(bits @ (1 | 2 | 4)), DecodingResult::U8(d)) => {
+                Samples::U8(unpack(&d, width, height, channels, bits, false))
+            }
+            (ColorType::YCbCr(8), DecodingResult::U8(d)) => {
+                let mut rgb = Vec::with_capacity(d.len());
+                for p in d.chunks_exact(3) {
+                    rgb.extend_from_slice(&ycbcr_to_rgb(p)[..3]);
+                }
+                Samples::U8(rgb)
+            }
+            (_, DecodingResult::U8(mut d)) => {
+                if associated_alpha {
+                    unassociate(&mut d, channels, 255.0);
+                }
+                Samples::U8(d)
+            }
+            (_, DecodingResult::U16(mut d)) => {
+                if associated_alpha {
+                    unassociate(&mut d, channels, 65535.0);
+                }
+                Samples::U16(d)
+            }
+            (_, DecodingResult::U32(d)) => Samples::U32(d),
+            (_, DecodingResult::F32(d)) => Samples::F32(d),
+            (_, DecodingResult::F64(d)) => Samples::F64(d),
+            (_, DecodingResult::I8(d)) => Samples::I8(d),
+            (_, DecodingResult::I16(d)) => Samples::I16(d),
+            (_, DecodingResult::I32(d)) => Samples::I32(d),
+            (_, DecodingResult::U64(d)) => Samples::F64(d.into_iter().map(|v| v as f64).collect()),
+            (_, DecodingResult::I64(d)) => Samples::F64(d.into_iter().map(|v| v as f64).collect()),
+            (color, _) => return Err(format!("unsupported pixel format {color:?}")),
+        })
+    }
+
+    /// Reads the current page through the tiff crate, all planes, chunky.
+    fn read_generic(&mut self, page: u32, fill_order: u32) -> Result<(ColorType, DecodingResult)> {
+        if fill_order == 2 {
+            return self.read_bit_reversed(page);
+        }
+        let color = self.decoder.colortype().map_err(err)?;
+        let planar = self.tag(Tag::PlanarConfiguration)?.unwrap_or(1) == 2;
+        let image = read_all_planes(&mut self.decoder)?;
+        Ok((color, interleave(image, planar, color)))
+    }
+}
+
+/// Typed samples of a page (see [`TiffFile::decode_samples`]).
+pub enum Samples {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+    I8(Vec<i8>),
+    I16(Vec<i16>),
+    I32(Vec<i32>),
+}
+
+/// image-js `convertAlpha`: colour = round(colour * max / alpha).
+fn unassociate<T: Copy + Into<f64> + TryFrom<u32>>(data: &mut [T], channels: usize, max: f64) {
+    if channels < 2 {
+        return;
+    }
+    for px in data.chunks_exact_mut(channels) {
+        let alpha: f64 = px[channels - 1].into();
+        for c in &mut px[..channels - 1] {
+            let v = if alpha == 0.0 { 0.0 } else { ((*c).into() * max / alpha).round().min(max) };
+            if let Ok(v) = T::try_from(v as u32) {
+                *c = v;
+            }
+        }
+    }
+}
+
+/// Unpacks rows of `bits`-bit samples (padded to a byte) to one byte per sample; `invert` maps v to max - v.
+fn unpack(packed: &[u8], width: u32, height: u32, channels: usize, bits: u8, invert: bool) -> Vec<u8> {
+    let per_row = width as usize * channels;
+    if bits == 8 {
+        let mut out = packed[..(per_row * height as usize).min(packed.len())].to_vec();
+        if invert {
+            out.iter_mut().for_each(|v| *v = 255 - *v);
+        }
+        return out;
+    }
+    let row_bytes = (per_row * bits as usize).div_ceil(8);
+    let max = ((1u16 << bits) - 1) as u8;
+    let mut out = Vec::with_capacity(per_row * height as usize);
+    for y in 0..height as usize {
+        let src = &packed[y * row_bytes..(y + 1) * row_bytes];
+        for i in 0..per_row {
+            let bit = i * bits as usize;
+            let v = (src[bit / 8] >> (8 - bits as usize - bit % 8)) & max;
+            out.push(if invert { max - v } else { v });
+        }
+    }
+    out
 }
 
 impl TiffFile {
     /// FillOrder 2 (LSB first) on a page the tiff crate reads: it ignores the tag, so the page is read from a copy of
     /// the file whose strips (or tiles) have their bits reversed, as libtiff does before decompressing.
-    fn decode_bit_reversed(&mut self, page: u32, width: u32, height: u32) -> Result<Vec<u8>> {
+    fn read_bit_reversed(&mut self, page: u32) -> Result<(ColorType, DecodingResult)> {
         let tiled = self.decoder.find_tag(Tag::TileOffsets).map_err(err)?.is_some();
         let (offsets, counts) = if tiled { (Tag::TileOffsets, Tag::TileByteCounts) } else { (Tag::StripOffsets, Tag::StripByteCounts) };
         let offsets = self.decoder.get_tag_u64_vec(offsets).map_err(err)?;
@@ -118,7 +235,7 @@ impl TiffFile {
         let color = copy.colortype().map_err(err)?;
         let planar = copy.find_tag_unsigned::<u32>(Tag::PlanarConfiguration).map_err(err)?.unwrap_or(1) == 2;
         let image = read_all_planes(&mut copy)?;
-        to_rgba(color, interleave(image, planar, color), width, height)
+        Ok((color, interleave(image, planar, color)))
     }
 }
 
@@ -181,6 +298,13 @@ pub(crate) fn gray_to_rgba(packed: &[u8], width: u32, height: u32, bits: u8, inv
     }
 }
 
+/// ITU-R BT.601, full range (TIFF's default ReferenceBlackWhite).
+fn ycbcr_to_rgb(p: &[u8]) -> [u8; 4] {
+    let (y, cb, cr) = (p[0] as f32, p[1] as f32 - 128.0, p[2] as f32 - 128.0);
+    let c = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+    [c(y + 1.402 * cr), c(y - 0.344_136 * cb - 0.714_136 * cr), c(y + 1.772 * cb), 255]
+}
+
 /// `read_image` stops after the first plane; `read_image_to_buffer` sizes the buffer for all of them.
 fn read_all_planes(decoder: &mut Decoder<Cursor<Vec<u8>>>) -> Result<DecodingResult> {
     let mut image = DecodingResult::U8(Vec::new());
@@ -238,12 +362,7 @@ fn to_rgba(color: ColorType, image: DecodingResult, width: u32, height: u32) -> 
         let c = |v: u8| ((k * (255 - v as u32)) / 255) as u8;
         [c(p[0]), c(p[1]), c(p[2]), 255]
     };
-    let ycbcr = |p: &[u8]| {
-        // ITU-R BT.601, full range (TIFF's default ReferenceBlackWhite).
-        let (y, cb, cr) = (p[0] as f32, p[1] as f32 - 128.0, p[2] as f32 - 128.0);
-        let c = |v: f32| v.round().clamp(0.0, 255.0) as u8;
-        [c(y + 1.402 * cr), c(y - 0.344_136 * cb - 0.714_136 * cr), c(y + 1.772 * cb), 255]
-    };
+    let ycbcr = ycbcr_to_rgb;
 
     match (color, image) {
         (ColorType::Gray(bits @ (1 | 2 | 4 | 8)), DecodingResult::U8(data)) => {

@@ -13,6 +13,16 @@ fn tag(decoder: &mut Decoder<Cursor<Vec<u8>>>, tag: Tag) -> Result<Option<u32>> 
     decoder.find_tag_unsigned::<u32>(tag).map_err(err)
 }
 
+/// Decompressed samples of a page, packed (rows padded to a byte), before any colour interpretation.
+pub struct Packed {
+    pub data: Vec<u8>,
+    pub bits: u8,
+    /// 0 WhiteIsZero, 1 BlackIsZero, 3 palette. CCITT rows hold 1 for black runs, as libtiff writes them.
+    pub photometric: u32,
+    pub colormap: Option<Vec<u16>>,
+}
+
+/// RGBA of a page, like libtiff's RGBA interface.
 pub fn decode(
     decoder: &mut Decoder<Cursor<Vec<u8>>>,
     width: u32,
@@ -21,6 +31,24 @@ pub fn decode(
     photometric: Option<u32>,
     fill_order: u32,
 ) -> Result<Vec<u8>> {
+    let packed = read_packed(decoder, width, height, compression, photometric, fill_order)?;
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    match (packed.photometric, &packed.colormap) {
+        (0 | 1, _) => gray_to_rgba(&packed.data, width, height, packed.bits, packed.photometric == 0, &mut rgba),
+        (3, Some(map)) => palette_to_rgba(&packed.data, width, height, packed.bits, map, &mut rgba)?,
+        (other, _) => return Err(format!("unsupported photometric interpretation {other} for this page")),
+    }
+    Ok(rgba)
+}
+
+pub fn read_packed(
+    decoder: &mut Decoder<Cursor<Vec<u8>>>,
+    width: u32,
+    height: u32,
+    compression: u32,
+    photometric: Option<u32>,
+    fill_order: u32,
+) -> Result<Packed> {
     let bits = decoder
         .find_tag_unsigned_vec::<u16>(Tag::BitsPerSample)
         .map_err(err)?
@@ -98,13 +126,7 @@ pub fn decode(
         }
     }
 
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
-    match (photometric, colormap) {
-        (0 | 1, _) => gray_to_rgba(&raw, width, height, bits, photometric == 0, &mut rgba),
-        (3, Some(map)) => palette_to_rgba(&raw, width, height, bits, &map, &mut rgba)?,
-        (other, _) => return Err(format!("unsupported photometric interpretation {other} for this page")),
-    }
-    Ok(rgba)
+    Ok(Packed { data: raw, bits, photometric, colormap })
 }
 
 fn copy_into(out: &mut [u8], data: &[u8]) {
