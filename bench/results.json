@@ -1,0 +1,148 @@
+{
+  "date": "2026-12-06T22:43:31.885Z",
+  "node": "v22.22.3",
+  "rows": [
+    {
+      "sample": "color-jpeg-a4-200dpi-3p.tif",
+      "lib": "tiff.js",
+      "pages": 3,
+      "loadMs": 39.19137500000001,
+      "openMs": 1.7241660000000252,
+      "firstPageMs": 153.21637499999997,
+      "pageMs": 104.955333,
+      "totalMs": 314.241583,
+      "moduleMemory": 33554432,
+      "maxRss": 168460288
+    },
+    {
+      "sample": "color-jpeg-a4-200dpi-3p.tif",
+      "lib": "tiff-wasm",
+      "pages": 3,
+      "loadMs": 3.6240409999999983,
+      "openMs": 0.10591600000000767,
+      "firstPageMs": 85.3575,
+      "pageMs": 55.70937500000002,
+      "totalMs": 167.05825000000004,
+      "moduleMemory": 28966912,
+      "maxRss": 158973952
+    },
+    {
+      "sample": "color-lzw-a4-200dpi-2p.tif",
+      "lib": "tiff.js",
+      "pages": 2,
+      "loadMs": 38.88612500000001,
+      "openMs": 1.5561250000000086,
+      "firstPageMs": 93.13062500000001,
+      "pageMs": 64.89054099999998,
+      "totalMs": 129.56820800000003,
+      "moduleMemory": 33554432,
+      "maxRss": 143425536
+    },
+    {
+      "sample": "color-lzw-a4-200dpi-2p.tif",
+      "lib": "tiff-wasm",
+      "pages": 2,
+      "loadMs": 3.9606249999999967,
+      "openMs": 0.0825839999999971,
+      "firstPageMs": 47.384249999999994,
+      "pageMs": 39.10225,
+      "totalMs": 77.08500000000001,
+      "moduleMemory": 29360128,
+      "maxRss": 138625024
+    },
+    {
+      "sample": "fax-g4-a4-300dpi-10p.tif",
+      "lib": "tiff.js",
+      "pages": 10,
+      "loadMs": 39.959833,
+      "openMs": 1.648375000000044,
+      "firstPageMs": 65.915334,
+      "pageMs": 21.093250000000012,
+      "totalMs": 209.27866699999987,
+      "moduleMemory": 67108864,
+      "maxRss": 240107520
+    },
+    {
+      "sample": "fax-g4-a4-300dpi-10p.tif",
+      "lib": "tiff-wasm",
+      "pages": 10,
+      "loadMs": 3.7661250000000024,
+      "openMs": 0.10891599999999357,
+      "firstPageMs": 37.242667000000004,
+      "pageMs": 17.187415999999985,
+      "totalMs": 171.80245699999998,
+      "moduleMemory": 37945344,
+      "maxRss": 204013568
+    },
+    {
+      "sample": "gray-jpeg-a4-200dpi-3p.tif",
+      "lib": "tiff.js",
+      "pages": 3,
+      "loadMs": 38.796667,
+      "openMs": 1.811916999999994,
+      "firstPageMs": 83.91033300000001,
+      "pageMs": 48.22925000000001,
+      "totalMs": 144.22620899999998,
+      "moduleMemory": 33554432,
+      "maxRss": 166805504
+    },
+    {
+      "sample": "gray-jpeg-a4-200dpi-3p.tif",
+      "lib": "tiff-wasm",
+      "pages": 3,
+      "loadMs": 3.444459000000002,
+      "openMs": 0.07245799999999747,
+      "firstPageMs": 25.476959,
+      "pageMs": 11.918750000000003,
+      "totalMs": 35.676541,
+      "moduleMemory": 21102592,
+      "maxRss": 151093248
+    },
+    {
+      "sample": "gray-lzw-a4-200dpi-3p.tif",
+      "lib": "tiff.js",
+      "pages": 3,
+      "loadMs": 39.320083,
+      "openMs": 1.6144160000000056,
+      "firstPageMs": 61.27912500000001,
+      "pageMs": 38.125958000000026,
+      "totalMs": 114.120416,
+      "moduleMemory": 33554432,
+      "maxRss": 142491648
+    },
+    {
+      "sample": "gray-lzw-a4-200dpi-3p.tif",
+      "lib": "tiff-wasm",
+      "pages": 3,
+      "loadMs": 3.608416000000002,
+      "openMs": 0.0627500000000083,
+      "firstPageMs": 22.448249999999998,
+      "pageMs": 11.473084,
+      "totalMs": 34.51750000000001,
+      "moduleMemory": 20840448,
+      "maxRss": 145309696
+    }
+  ],
+  "sizes": {
+    "tiff.js": {
+      "files": [
+        "tiff.min.js"
+      ],
+      "raw": 1572831,
+      "gzip": 403815,
+      "brotli": 310300
+    },
+    "tiff-wasm": {
+      "files": [
+        "tiff_wasm_bg.wasm",
+        "tiff_wasm.js",
+        "index.js",
+        "directory.js",
+        "tags.js"
+      ],
+      "raw": 499018,
+      "gzip": 180492,
+      "brotli": 146032
+    }
+  }
+}

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tiff-wasm demo</title>
+<style>
+	:root { color-scheme: light dark; --line: #8884; --muted: #888; --accent: #2f6fde; }
+	* { box-sizing: border-box; }
+	body { margin: 0; font: 14px/1.45 system-ui, sans-serif; display: grid; grid-template-columns: 340px 1fr; height: 100vh; }
+	aside { border-right: 1px solid var(--line); overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+	main { overflow: auto; padding: 16px; }
+	h1 { font-size: 18px; margin: 0; }
+	h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 6px; }
+	.drop { border: 2px dashed var(--line); border-radius: 8px; padding: 18px; text-align: center; color: var(--muted); cursor: pointer; }
+	.drop.over { border-color: var(--accent); color: var(--accent); }
+	button { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--line); background: transparent; cursor: pointer; }
+	button:hover { border-color: var(--accent); }
+	.row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+	.file { border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+	.file b { word-break: break-all; }
+	.pages { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+	.pages button { padding: 2px 7px; font-size: 12px; }
+	.pages button.on { background: var(--accent); color: white; border-color: var(--accent); }
+	.muted { color: var(--muted); font-size: 12px; }
+	table { border-collapse: collapse; font-size: 12px; width: 100%; }
+	td { border-bottom: 1px solid var(--line); padding: 2px 4px; vertical-align: top; word-break: break-all; }
+	td:first-child { color: var(--muted); white-space: nowrap; }
+	canvas { max-width: 100%; background: repeating-conic-gradient(#8882 0% 25%, transparent 0% 50%) 50% / 16px 16px; box-shadow: 0 1px 6px #0003; }
+	.times { font-variant-numeric: tabular-nums; }
+	#log { font: 12px ui-monospace, monospace; white-space: pre-wrap; color: var(--muted); }
+</style>
+</head>
+<body>
+<aside>
+	<div>
+		<h1>tiff-wasm</h1>
+		<div class="muted">TIFF decoding, merging and encoding in Rust/WebAssembly, running in a Web Worker.</div>
+	</div>
+	<label class="drop" id="drop">Drop TIFF files here or click to choose<input type="file" id="pick" accept=".tif,.tiff,image/tiff" multiple hidden></label>
+	<div class="row">
+		<button data-sample="../tests/fixtures/multipage.tif">Sample: 5 mixed pages</button>
+		<button data-sample="../bench/samples/fax-g4-a4-300dpi-10p.tif">Sample: 10 page fax</button>
+		<button data-sample="../bench/samples/color-jpeg-a4-200dpi-3p.tif">Sample: colour JPEG</button>
+	</div>
+	<section>
+		<h2>Files</h2>
+		<div id="files" class="row" style="flex-direction:column;align-items:stretch"></div>
+	</section>
+	<section>
+		<h2>Tools</h2>
+		<div class="row">
+			<button id="merge">Merge all files</button>
+			<button id="extract">Current page to new TIFF</button>
+			<button id="split">Split current file</button>
+			<button id="encode">Re-encode current page as G4</button>
+		</div>
+		<label class="row muted" style="margin-top:8px"><input type="checkbox" id="compare"> Also decode with tiff.js (LibTIFF/Emscripten, main thread) to compare</label>
+	</section>
+	<section>
+		<h2>Log</h2>
+		<div id="log"></div>
+	</section>
+</aside>
+<main>
+	<div class="row times" id="times"></div>
+	<div id="view" style="margin-top:10px"></div>
+	<h2 style="margin-top:16px">Page info and tags</h2>
+	<table id="tags"></table>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

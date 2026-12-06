@@ -6,9 +6,11 @@
 mod ccitt;
 mod decode;
 mod raw;
+#[cfg(feature = "encode")]
 mod writer;
 
 pub use decode::{Page, Samples, TiffFile};
+#[cfg(feature = "encode")]
 pub use writer::{EncodeOptions, Mode, TiffWriter};
 
 use wasm_bindgen::prelude::*;
@@ -69,13 +71,16 @@ impl TiffDecoder {
     }
 }
 
+#[cfg(feature = "encode")]
 /// Builds a multi-page TIFF: pages copied losslessly from existing TIFFs (merge, split, reorder) and pages encoded
 /// from RGBA pixels, in the order they are added.
+#[cfg(feature = "encode")]
 #[wasm_bindgen]
 pub struct TiffEncoder {
     writer: TiffWriter,
 }
 
+#[cfg(feature = "encode")]
 #[wasm_bindgen]
 impl TiffEncoder {
     #[wasm_bindgen(constructor)]
@@ -129,6 +134,7 @@ impl TiffEncoder {
     }
 }
 
+#[cfg(feature = "encode")]
 impl Default for TiffEncoder {
     fn default() -> Self {
         Self::new()

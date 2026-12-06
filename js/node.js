@@ -1,4 +1,4 @@
-// Node.js entry: loads the WebAssembly module synchronously from disk, so the API is usable at once.
+// Node.js entry: loads the WebAssembly module synchronously from disk, so the API works at once.
 import { readFileSync } from 'node:fs';
 import { initSync } from './index.js';
 

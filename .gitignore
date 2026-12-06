@@ -1,3 +1,5 @@
 target/
 pkg/
 node_modules/
+bench/samples/
+bench/progress.log

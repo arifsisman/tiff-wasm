@@ -1,29 +1,23 @@
-// tiff-wasm: TIFF decoding in Rust/WebAssembly with three faces:
+// tiff-wasm: read, write, merge and split TIFF files in browsers, Web Workers and Node, with a Rust/WebAssembly core.
 //
-// - `openTiff` / `TiffDocument`: page-by-page RGBA (ImageData-ready), the native API.
-// - `Tiff`: a drop-in for tiff.js (`new Tiff({ buffer })`, countDirectory, setDirectory, width, height, getField,
-//   readRGBAImage, toCanvas, toDataURL, close).
-// - `decode`, `pageCount`, `isMultiPage`, `tagNames`, `TiffIfd`, `IFD`: a drop-in for image-js `tiff`.
-//
-// The WebAssembly module must be loaded once before decoding: `await init()` (fetches tiff_wasm_bg.wasm next to
-// this package) or `initSync({ module })`. The `tiff-wasm/node` entry does that by itself.
-// Every decoder owns its own copy of the file in WebAssembly memory and frees it on close()/free(); a forgotten
-// one is freed when it is garbage collected. Nothing is shared between decoders and there is no file system.
-import wasmInit, { initSync as wasmInitSync, TiffDecoder } from '../pkg/tiff_wasm.js';
-import { IFD, TiffIfd, readDirectories, toBytes } from './ifd.js';
-import * as exifTags from './tags/exif.js';
-import * as gpsTags from './tags/gps.js';
-import * as standardTags from './tags/standard.js';
-import { TiffTag } from './tags/tiffjs.js';
+// Load the WebAssembly module once with `await init()` (or `initSync`); the `tiff-wasm` Node entry does it by
+// itself. Every reader and writer owns its memory: nothing is shared, there is no file system, and close() (or
+// garbage collection) frees it.
+import wasmInit, { initSync as wasmInitSync, TiffDecoder, TiffEncoder } from '../pkg/tiff_wasm.js';
+import { TiffError, Tags, pageInfo, readDirectories, toBytes } from './directory.js';
+import { TAG_IDS, TAG_NAMES } from './tags.js';
+
+export { TiffError, Tags, TAG_IDS, TAG_NAMES };
 
 let ready = false;
 let loading;
 
 /**
- * Loads the WebAssembly module (once). `input` is optional: a URL or path of tiff_wasm_bg.wasm, its bytes, a
- * Response or a compiled WebAssembly.Module. Without it the file next to this script is fetched.
+ * Loads the WebAssembly module (once; later calls wait for the first). `input` is optional: the URL of
+ * tiff_wasm_bg.wasm, its bytes, a Response or a WebAssembly.Module. By default the file next to this script is
+ * fetched (`new URL('tiff_wasm_bg.wasm', import.meta.url)`).
  */
-export async function init(input) {
+export default async function init(input) {
 	if (ready) return;
 	loading ??= wasmInit(input === undefined ? undefined : { module_or_path: input }).then(
 		() => {
@@ -36,317 +30,385 @@ export async function init(input) {
 	);
 	await loading;
 }
+export { init };
 
-/** Loads the WebAssembly module synchronously from its bytes or a compiled WebAssembly.Module. */
+/** Loads the WebAssembly module synchronously from its bytes or a WebAssembly.Module. */
 export function initSync(module) {
 	if (ready) return;
 	wasmInitSync({ module });
 	ready = true;
 }
 
-/** True once init()/initSync() has loaded the module. */
+/** True once the WebAssembly module is loaded. */
 export function isReady() {
 	return ready;
 }
 
 function requireReady() {
-	if (!ready) throw new Error('tiff-wasm is not initialised: call `await init()` (or `initSync`) first');
+	if (!ready) throw new TiffError('tiff-wasm is not loaded yet: call `await init()` (or `initSync`) first');
 }
 
-/** Creates a canvas in a page (HTMLCanvasElement) or a worker (OffscreenCanvas). */
+/** Runs a WebAssembly call, turning its errors into TiffError. */
+function call(action) {
+	try {
+		return action();
+	} catch (error) {
+		if (error instanceof TiffError) throw error;
+		throw new TiffError(error?.message ?? String(error), { cause: error });
+	}
+}
+
 function createCanvas(width, height) {
+	if (typeof OffscreenCanvas !== 'undefined' && typeof document === 'undefined') return new OffscreenCanvas(width, height);
 	if (typeof document !== 'undefined') {
 		const canvas = document.createElement('canvas');
 		canvas.width = width;
 		canvas.height = height;
 		return canvas;
 	}
-	if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(width, height);
-	throw new Error('no canvas available (neither document nor OffscreenCanvas)');
+	throw new TiffError('no canvas here (neither document nor OffscreenCanvas)');
 }
 
-function toImageData(page) {
-	if (typeof ImageData === 'undefined') throw new Error('ImageData is not available here; use decodePage()');
-	return new ImageData(page.data, page.width, page.height);
-}
-
-function drawToCanvas(page) {
-	const canvas = createCanvas(page.width, page.height);
-	canvas.getContext('2d').putImageData(toImageData(page), 0, 0);
-	return canvas;
+function imageDataOf(image) {
+	if (typeof ImageData === 'undefined') throw new TiffError('ImageData is not available here; use decode()');
+	return new ImageData(image.data, image.width, image.height);
 }
 
 async function canvasToBlob(canvas, type, quality) {
 	if (canvas.convertToBlob) return canvas.convertToBlob({ type, quality });
-	return new Promise((resolve, reject) => canvas.toBlob(blob => (blob ? resolve(blob) : reject(new Error('toBlob failed'))), type, quality));
+	return new Promise((resolve, reject) => canvas.toBlob(blob => (blob ? resolve(blob) : reject(new TiffError('canvas encoding failed'))), type, quality));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Native API
+// Reading
 
 /**
- * An open TIFF file, decoded page by page. `data` is an ArrayBuffer, typed array, DataView or Buffer; it is copied,
- * so the caller may drop or reuse it. Call close() when done (or use `using` with Symbol.dispose).
+ * One page of an open TIFF. Size, `info` and `tags` come from the directory alone; the decode* / to* methods
+ * decode the pixels (each call decodes again: keep the result if you need it twice).
  */
-export class TiffDocument {
-	constructor(data) {
-		requireReady();
-		this._decoder = new TiffDecoder(toBytes(data));
-		this._bytes = toBytes(data);
-		this._directories = undefined;
+export class TiffPage {
+	/** @param {TiffReader} reader */
+	constructor(reader, index) {
+		this.reader = reader;
+		this.index = index;
+		this._tags = undefined;
 	}
 
-	/** Number of pages. */
-	get pageCount() {
-		return this._open().pageCount;
+	get width() {
+		return call(() => this.reader._wasm().pageWidth(this.index));
 	}
 
-	/** Page size from its directory, without decoding (0 based index). */
-	pageSize(index) {
-		const decoder = this._open();
-		return { width: decoder.pageWidth(index), height: decoder.pageHeight(index) };
+	get height() {
+		return call(() => this.reader._wasm().pageHeight(this.index));
 	}
 
-	/** Decodes a page to `{ width, height, data }`, `data` an RGBA Uint8ClampedArray ready for ImageData. */
-	decodePage(index) {
-		const decoder = this._open();
-		const rgba = decoder.decodeRgba(index);
+	/** All tags of the page, with `exif` and `gps` when present. */
+	get tags() {
+		return (this._tags ??= this.reader._directories()[this.index] ?? new Tags('tiff'));
+	}
+
+	/** What the page is: compression, photometric, bits, resolution, orientation, page number, texts... */
+	get info() {
+		return pageInfo(this.tags);
+	}
+
+	/**
+	 * Pixels as 8-bit RGBA, top row first, straight alpha: `{ width, height, data }` with a Uint8ClampedArray, ready
+	 * for `new ImageData(data, width, height)`. Rendered like LibTIFF's RGBA interface: fax, gray, palette, CMYK,
+	 * YCbCr and 16-bit pages become RGBA; Orientation 2-4 flips the image.
+	 */
+	decode() {
+		const wasm = this.reader._wasm();
+		const rgba = call(() => wasm.decodeRgba(this.index));
 		return {
-			width: decoder.pageWidth(index),
-			height: decoder.pageHeight(index),
+			width: wasm.pageWidth(this.index),
+			height: wasm.pageHeight(this.index),
 			data: new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength),
 		};
 	}
 
-	/** Decodes a page to an ImageData (in a page or a worker). */
-	toImageData(index) {
-		return toImageData(this.decodePage(index));
+	/** The page as an ImageData (page or worker). */
+	toImageData() {
+		return imageDataOf(this.decode());
 	}
 
-	/** Decodes a page onto a new canvas (HTMLCanvasElement in a page, OffscreenCanvas in a worker). */
-	toCanvas(index) {
-		return drawToCanvas(this.decodePage(index));
+	/** The page as an ImageBitmap: cheap to draw, and transferable from a worker to the page. */
+	toImageBitmap() {
+		return createImageBitmap(this.toImageData());
 	}
 
-	/** Decodes a page and encodes it (PNG by default) as a Blob. Works in a worker. */
-	toBlob(index, type = 'image/png', quality) {
-		return canvasToBlob(this.toCanvas(index), type, quality);
+	/** The page on a new canvas: OffscreenCanvas in a worker, HTMLCanvasElement in a page. */
+	toCanvas() {
+		const image = this.decode();
+		const canvas = createCanvas(image.width, image.height);
+		canvas.getContext('2d').putImageData(imageDataOf(image), 0, 0);
+		return canvas;
 	}
 
-	/** A page's samples as image-js `tiff` gives them (see `decode`). */
-	decodeSamples(index) {
-		return this._open().decodeSamples(index);
+	/** The page encoded by the browser (PNG by default) as a Blob. */
+	toBlob(type = 'image/png', quality) {
+		return canvasToBlob(this.toCanvas(), type, quality);
 	}
 
-	/** A page's directory (tags), as a TiffIfd without samples. */
-	directory(index) {
-		this._directories ??= readDirectories(this._bytes);
-		return this._directories[index];
+	/** The page as a data URL (PNG by default). Needs a DOM canvas: in a worker, use toBlob(). */
+	toDataURL(type = 'image/png', quality) {
+		const canvas = this.toCanvas();
+		if (!canvas.toDataURL) throw new TiffError('toDataURL needs a DOM canvas; in a worker use toBlob()');
+		return canvas.toDataURL(type, quality);
 	}
 
-	/** Frees the decoder and its copy of the file. */
+	/**
+	 * The page's samples, for processing rather than display: chunky (interleaved), one array element per sample,
+	 * rows in stored order (Orientation is not applied). `data` is a Uint8Array for 1 to 8 bits (1, 2 and 4-bit
+	 * samples get a byte each), Uint16Array, Uint32Array, Int8/16/32Array, Float32Array or Float64Array.
+	 * Normalised so that 0 is black (min-is-white pages are inverted), alpha is straight, and JPEG YCbCr is RGB.
+	 * Palette pages give indices into `palette` (8-bit RGB triplets).
+	 */
+	readRaster() {
+		const wasm = this.reader._wasm();
+		const data = call(() => wasm.decodeSamples(this.index));
+		const info = this.info;
+		const palette = info.photometric === 'palette' ? paletteOf(this.tags.get(320), info.bitsPerSample) : undefined;
+		let photometric = info.photometric;
+		if (photometric === 'min-is-white' || (photometric === undefined && info.compression.startsWith('ccitt'))) photometric = 'min-is-black';
+		if (photometric === 'ycbcr' && info.compression === 'jpeg') photometric = 'rgb';
+		return {
+			width: wasm.pageWidth(this.index),
+			height: wasm.pageHeight(this.index),
+			samplesPerPixel: data.length / (wasm.pageWidth(this.index) * wasm.pageHeight(this.index)),
+			bitsPerSample: info.bitsPerSample,
+			photometric: photometric ?? 'min-is-black',
+			data,
+			palette,
+		};
+	}
+}
+
+/** ColorMap (16-bit R, G, B planes) as 8-bit RGB triplets, scaled the way LibTIFF does. */
+function paletteOf(colorMap, bits) {
+	if (!colorMap) return undefined;
+	const n = 2 ** bits;
+	const eightBit = Array.prototype.slice.call(colorMap, 0, 3 * n).every(v => v < 256);
+	const out = new Uint8Array(n * 3);
+	for (let i = 0; i < n; i++) {
+		for (let c = 0; c < 3; c++) {
+			const v = colorMap[c * n + i] ?? 0;
+			out[i * 3 + c] = eightBit ? v : v >> 8;
+		}
+	}
+	return out;
+}
+
+/**
+ * An open TIFF file. The bytes are copied into WebAssembly memory, so `data` can be reused or transferred.
+ * Close it when done (or `using reader = openTiff(data)`).
+ */
+export class TiffReader {
+	constructor(data) {
+		requireReady();
+		const bytes = toBytes(data);
+		this._decoder = call(() => new TiffDecoder(bytes));
+		this._bytes = bytes;
+		this._tags = undefined;
+	}
+
+	/** Number of pages. */
+	get pageCount() {
+		return this._wasm().pageCount;
+	}
+
+	/** A page by 0 based index. */
+	page(index) {
+		if (!Number.isInteger(index) || index < 0 || index >= this.pageCount) {
+			throw new TiffError(`page ${index} is out of range (the file has ${this.pageCount} pages)`);
+		}
+		return new TiffPage(this, index);
+	}
+
+	/** All pages, in order. */
+	pages() {
+		return Array.from({ length: this.pageCount }, (_, i) => new TiffPage(this, i));
+	}
+
+	*[Symbol.iterator]() {
+		for (let i = 0; i < this.pageCount; i++) yield new TiffPage(this, i);
+	}
+
+	/** Frees the decoder and its copy of the file. Further calls throw. */
 	close() {
 		this._decoder?.free();
 		this._decoder = null;
 		this._bytes = null;
-		this._directories = undefined;
+		this._tags = undefined;
 	}
 
 	[Symbol.dispose]() {
 		this.close();
 	}
 
-	_open() {
-		if (!this._decoder) throw new Error('the TIFF document is closed');
+	_wasm() {
+		if (!this._decoder) throw new TiffError('the TIFF reader is closed');
 		return this._decoder;
+	}
+
+	_directories() {
+		this._wasm();
+		return (this._tags ??= readDirectories(this._bytes));
 	}
 }
 
-/** Opens a TIFF file for page-by-page decoding. */
+/** Opens a TIFF file for page-by-page reading. */
 export function openTiff(data) {
-	return new TiffDocument(data);
+	return new TiffReader(data);
+}
+
+/** Decodes pages (all, or the given indices) to RGBA images in one call. */
+export function decodeTiff(data, { pages } = {}) {
+	const reader = new TiffReader(data);
+	try {
+		const indices = pages ?? Array.from({ length: reader.pageCount }, (_, i) => i);
+		return indices.map(i => reader.page(i).decode());
+	} finally {
+		reader.close();
+	}
+}
+
+/** Page information and tags of every page, without decoding any pixels (no WebAssembly needed). */
+export function readTiffInfo(data) {
+	return readDirectories(toBytes(data)).map((tags, index) => ({ index, ...pageInfo(tags), tags }));
+}
+
+/** Number of pages, from the directories alone (no WebAssembly needed). */
+export function countPages(data) {
+	return readDirectories(toBytes(data)).length;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// tiff.js compatible API
+// Writing
 
-class TiffException {
-	constructor(message) {
-		this.message = message;
-		this.name = 'Tiff.Exception';
+const MODES = { auto: 0, bilevel: 1, gray: 2, rgb: 3, rgba: 4 };
+const COMPRESSIONS = { auto: 0, none: 1, 'ccitt-g4': 4, lzw: 5, deflate: 8, packbits: 32773 };
+
+/** Pixels of an ImageData-like object, a canvas, an ImageBitmap or an <img> as `{ width, height, data }`. */
+function pixelsOf(image) {
+	if (image && typeof image.width === 'number' && image.data && image.data.length !== undefined) return image;
+	if (image && typeof image.getContext === 'function') {
+		const context = image.getContext('2d');
+		return context.getImageData(0, 0, image.width, image.height);
 	}
+	if (image && typeof image.width === 'number') {
+		const width = image.naturalWidth ?? image.width;
+		const height = image.naturalHeight ?? image.height;
+		const canvas = createCanvas(width, height);
+		const context = canvas.getContext('2d');
+		context.drawImage(image, 0, 0);
+		return context.getImageData(0, 0, width, height);
+	}
+	throw new TiffError('expected ImageData, { width, height, data }, a canvas, an ImageBitmap or an image');
 }
 
 /**
- * Drop-in for tiff.js's `Tiff`. Differences: the module must be initialised first (`await init()`), `initialize`
- * does nothing (memory grows per decoder and is freed on close), there is no `Tiff.Module` file system, and
- * `readRGBAImage`/`toCanvas` give straight (not premultiplied) alpha, which is what canvas expects.
+ * Builds a multi-page TIFF from pages of other TIFFs (copied as they are: no decoding, no quality loss) and from
+ * images (encoded). Pages come out in the order they are added.
  */
-export class Tiff {
-	constructor(params) {
+export class TiffWriter {
+	constructor() {
 		requireReady();
-		this._bytes = toBytes(params.buffer);
-		try {
-			this._decoder = new TiffDecoder(this._bytes);
-		} catch (error) {
-			const exception = new TiffException('The function TIFFOpen returns NULL');
-			exception.cause = error;
-			throw exception;
-		}
-		this._current = 0;
-		this._directories = undefined;
-		// tiff.js wrote the file to its virtual file system under this name; there is none here.
-		this._filename = '';
+		this._encoder = new TiffEncoder();
 	}
 
-	/** Accepted for compatibility; nothing to set up (no shared module, no TOTAL_MEMORY). */
-	static initialize(_options) {}
-
-	width() {
-		return this._open().pageWidth(this._current);
-	}
-
-	height() {
-		return this._open().pageHeight(this._current);
-	}
-
-	currentDirectory() {
-		return this._current;
-	}
-
-	countDirectory() {
-		return this._open().pageCount;
-	}
-
-	/** Selects a page (0 based). Returns 1, or 0 when there is no such page (as libtiff does). */
-	setDirectory(index) {
-		if (!Number.isInteger(index) || index < 0 || index >= this._open().pageCount) return 0;
-		this._current = index;
-		return 1;
+	/** Pages added so far. */
+	get pageCount() {
+		return this._wasm().pageCount;
 	}
 
 	/**
-	 * A tag of the current page (Tiff.Tag.* or the tag number). Numeric tags give their (first) value, ASCII tags
-	 * their text; a missing tag gives 0, as tiff.js does.
+	 * Copies pages of a TIFF (bytes or an open TiffReader) without re-encoding: all of them, or the 0 based `pages`
+	 * in the given order (repeats allowed). EXIF/GPS/SubIFD links are not carried over.
 	 */
-	getField(tag) {
-		this._directories ??= readDirectories(this._bytes);
-		const value = this._directories[this._current]?.fields.get(tag);
-		if (value === undefined) return 0;
-		if (typeof value === 'number' || typeof value === 'string') return value;
-		return value.length ? value[0] : 0;
+	addPages(source, pages) {
+		const bytes = source instanceof TiffReader ? (source._wasm(), source._bytes) : toBytes(source);
+		call(() => this._wasm().addTiff(bytes, pages ? Uint32Array.from(pages) : undefined));
+		return this;
 	}
 
-	/** RGBA of the current page (top row first) as an ArrayBuffer. */
-	readRGBAImage() {
-		const rgba = this._open().decodeRgba(this._current);
-		return rgba.byteOffset === 0 && rgba.byteLength === rgba.buffer.byteLength ? rgba.buffer : rgba.slice().buffer;
+	/**
+	 * Encodes an image as a page. `image`: ImageData, `{ width, height, data }` (RGBA), a canvas, an ImageBitmap or
+	 * an <img>. Options:
+	 * - mode: 'auto' (default: black-and-white, gray, RGB or RGBA, whichever holds the pixels), 'bilevel', 'gray',
+	 *   'rgb' or 'rgba'. Bilevel and gray flatten alpha onto white; bilevel cuts at `threshold` (default 128).
+	 * - compression: 'auto' (default: 'ccitt-g4' for bilevel, else 'lzw'), 'none', 'ccitt-g4', 'lzw', 'deflate',
+	 *   'packbits'. LZW and Deflate use the horizontal predictor.
+	 * - dpi: resolution to record (e.g. 200 or 300 for scans); left out by default.
+	 */
+	addImage(image, { mode = 'auto', compression = 'auto', threshold = 128, dpi = 0 } = {}) {
+		if (!(mode in MODES)) throw new TiffError(`unknown mode '${mode}'`);
+		if (!(compression in COMPRESSIONS)) throw new TiffError(`unknown compression '${compression}'`);
+		const { width, height, data } = pixelsOf(image);
+		const rgba = data instanceof Uint8Array ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+		call(() => this._wasm().addRgba(rgba, width, height, MODES[mode], COMPRESSIONS[compression], threshold, dpi));
+		return this;
 	}
 
-	/** Current page on a new canvas: an HTMLCanvasElement in a page, an OffscreenCanvas in a worker. */
-	toCanvas() {
-		return drawToCanvas(this._page());
+	/** The TIFF file. The writer is empty afterwards and can build another file. */
+	finish() {
+		return call(() => this._wasm().finish());
 	}
 
-	/** Current page as a data URL (PNG by default). Needs a DOM canvas; in a worker use toBlob(). */
-	toDataURL(type, quality) {
-		const canvas = this.toCanvas();
-		if (!canvas.toDataURL) throw new Error('toDataURL needs a DOM canvas; in a worker use toBlob()');
-		return canvas.toDataURL(type, quality);
+	/** The TIFF file as a Blob (image/tiff). */
+	toBlob() {
+		return new Blob([this.finish()], { type: 'image/tiff' });
 	}
 
-	/** Current page as an encoded Blob (PNG by default). Not in tiff.js; works in a worker. */
-	toBlob(type = 'image/png', quality) {
-		return canvasToBlob(this.toCanvas(), type, quality);
-	}
-
-	/** Current page as an ImageData. Not in tiff.js. */
-	toImageData() {
-		return toImageData(this._page());
-	}
-
-	/** Frees the decoder. */
+	/** Frees the writer. */
 	close() {
-		this._decoder?.free();
-		this._decoder = null;
-		this._bytes = null;
-		this._directories = undefined;
+		this._encoder?.free();
+		this._encoder = null;
 	}
 
-	_page() {
-		const decoder = this._open();
-		const rgba = decoder.decodeRgba(this._current);
-		return {
-			width: decoder.pageWidth(this._current),
-			height: decoder.pageHeight(this._current),
-			data: new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength),
-		};
+	[Symbol.dispose]() {
+		this.close();
 	}
 
-	_open() {
-		if (!this._decoder) throw new TiffException('the TIFF file is closed');
-		return this._decoder;
+	_wasm() {
+		if (!this._encoder) throw new TiffError('the TIFF writer is closed');
+		return this._encoder;
 	}
 }
-Tiff.Tag = TiffTag;
-Tiff.Exception = TiffException;
-/** tiff.js exposed its Emscripten module here; kept (always null) for code that reads or swaps it. */
-Tiff.Module = null;
-Tiff.uniqueIdForFileName = 0;
 
-// ---------------------------------------------------------------------------------------------------------------
-// image-js `tiff` compatible API
-
-/**
- * Decodes a TIFF the way image-js `tiff` does: one TiffIfd per page with its tags and, unless `ignoreImageData`,
- * its samples in `data`. `pages` limits it to some page indices.
- */
-export function decode(data, options = {}) {
-	const { pages, ignoreImageData = false } = options;
-	if (pages) {
-		for (const page of pages) {
-			if (page < 0 || !Number.isInteger(page)) throw new RangeError(`Index ${page} is invalid. Must be a positive integer.`);
-		}
-	}
-	const bytes = toBytes(data);
-	const directories = readDirectories(bytes);
-	if (pages) {
-		const max = Math.max(...pages);
-		if (max >= directories.length) {
-			throw new RangeError(`Index ${max} is out of bounds. The stack only contains ${directories.length} images.`);
-		}
-	}
-	const wanted = pages ? directories.filter((_, index) => pages.includes(index)) : directories;
-	if (ignoreImageData) return wanted;
-
-	requireReady();
-	const decoder = new TiffDecoder(bytes);
+function withWriter(build) {
+	const writer = new TiffWriter();
 	try {
-		for (const ifd of wanted) ifd.data = decoder.decodeSamples(directories.indexOf(ifd));
+		build(writer);
+		return writer.finish();
 	} finally {
-		decoder.free();
+		writer.close();
 	}
-	return wanted;
 }
 
-/** Number of pages. Throws when the file has none. */
-export function pageCount(data) {
-	const count = readDirectories(toBytes(data)).length;
-	if (count === 0) throw new Error('Unsupported ifdCount: 0');
-	return count;
+/** Merges TIFF files into one, pages in order and untouched. Items: bytes, or `{ data, pages }` to pick pages. */
+export function mergeTiffs(sources) {
+	return withWriter(writer => {
+		for (const source of sources) {
+			if (source && !ArrayBuffer.isView(source) && !(source instanceof ArrayBuffer) && 'data' in source) writer.addPages(source.data, source.pages);
+			else writer.addPages(source);
+		}
+	});
 }
 
-/** True when the file has more than one page. */
-export function isMultiPage(data) {
-	return readDirectories(toBytes(data), 2).length > 1;
+/** A new TIFF with only the given pages (0 based, in the given order), untouched. */
+export function extractPages(data, pages) {
+	return withWriter(writer => writer.addPages(data, pages));
 }
 
-/** Tag names by number, for the standard, EXIF and GPS directories. */
-export const tagNames = {
-	standard: standardTags.tagsById,
-	exif: exifTags.tagsById,
-	gps: gpsTags.tagsById,
-};
+/** One single-page TIFF per page, untouched. */
+export function splitTiff(data) {
+	const count = countPages(data);
+	return Array.from({ length: count }, (_, i) => extractPages(data, [i]));
+}
 
-export { IFD, TiffIfd, TiffDecoder };
-export default init;
+/** Encodes one image or a list of images as a (multi-page) TIFF. Options as TiffWriter.addImage. */
+export function encodeTiff(images, options) {
+	const list = Array.isArray(images) ? images : [images];
+	return withWriter(writer => list.forEach(image => writer.addImage(image, options)));
+}
