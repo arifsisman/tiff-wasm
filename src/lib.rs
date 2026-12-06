@@ -6,8 +6,10 @@
 mod ccitt;
 mod decode;
 mod raw;
+mod writer;
 
 pub use decode::{Page, Samples, TiffFile};
+pub use writer::{EncodeOptions, Mode, TiffWriter};
 
 use wasm_bindgen::prelude::*;
 
@@ -64,5 +66,71 @@ impl TiffDecoder {
     #[wasm_bindgen(js_name = decodeRgba)]
     pub fn decode_rgba(&mut self, page: u32) -> Result<Vec<u8>, JsError> {
         Ok(self.file.decode(page).map_err(|e| JsError::new(&e))?.rgba)
+    }
+}
+
+/// Builds a multi-page TIFF: pages copied losslessly from existing TIFFs (merge, split, reorder) and pages encoded
+/// from RGBA pixels, in the order they are added.
+#[wasm_bindgen]
+pub struct TiffEncoder {
+    writer: TiffWriter,
+}
+
+#[wasm_bindgen]
+impl TiffEncoder {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> TiffEncoder {
+        TiffEncoder { writer: TiffWriter::new() }
+    }
+
+    /// Pages added so far.
+    #[wasm_bindgen(getter, js_name = pageCount)]
+    pub fn page_count(&self) -> u32 {
+        self.writer.page_count()
+    }
+
+    /// Copies pages of a TIFF as they are (no decoding, no re-compression): all of them, or the 0 based `pages` in
+    /// the given order. Returns the number of pages added.
+    #[wasm_bindgen(js_name = addTiff)]
+    pub fn add_tiff(&mut self, bytes: &[u8], pages: Option<Vec<u32>>) -> Result<u32, JsError> {
+        self.writer.add_pages(bytes, pages.as_deref()).map_err(|e| JsError::new(&e))
+    }
+
+    /// Encodes RGBA pixels (`width * height * 4` bytes) as a page.
+    /// `mode`: 0 auto, 1 bilevel, 2 gray, 3 RGB, 4 RGBA. `compression`: 0 auto (G4 for bilevel, LZW otherwise),
+    /// 1 none, 4 CCITT G4, 5 LZW, 8 Deflate, 32773 PackBits. `threshold`: bilevel cut-off (luminance).
+    /// `dpi`: resolution, 0 to leave it out.
+    #[wasm_bindgen(js_name = addRgba)]
+    pub fn add_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        mode: u8,
+        compression: u32,
+        threshold: u8,
+        dpi: f64,
+    ) -> Result<(), JsError> {
+        let mode = match mode {
+            0 => Mode::Auto,
+            1 => Mode::Bilevel,
+            2 => Mode::Gray,
+            3 => Mode::Rgb,
+            4 => Mode::Rgba,
+            other => return Err(JsError::new(&format!("unknown mode {other}"))),
+        };
+        let options = EncodeOptions { mode, compression, threshold, dpi };
+        self.writer.add_rgba(rgba, width, height, &options).map_err(|e| JsError::new(&e))
+    }
+
+    /// The TIFF file. The encoder is empty afterwards and can build another one.
+    pub fn finish(&mut self) -> Result<Vec<u8>, JsError> {
+        self.writer.finish().map_err(|e| JsError::new(&e))
+    }
+}
+
+impl Default for TiffEncoder {
+    fn default() -> Self {
+        Self::new()
     }
 }
