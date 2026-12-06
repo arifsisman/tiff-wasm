@@ -3,3 +3,7 @@ pkg/
 node_modules/
 bench/samples/
 bench/progress.log
+pkg-lite/
+js/lite.js
+js/lite.d.ts
+js/node-lite.js

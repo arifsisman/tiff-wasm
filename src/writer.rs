@@ -218,11 +218,22 @@ impl TiffWriter {
             Ok(())
         };
         if let Some(at) = ifd.uint(513).filter(|&a| a > 0 && (a as usize) < data.len()) {
-            let len = ifd.uint(514).map(|n| n as usize).unwrap_or(data.len() - at as usize);
-            let blob = slice(at, len);
-            let n = blob.len() as u32;
-            place(self, node, 513, vec![blob])?;
-            node.entries.push(Entry::longs(514, &[n]));
+            let len = ifd.uint(514).map(|n| n as usize).unwrap_or(data.len() - at as usize).min(data.len() - at as usize);
+            // Usually the stream is the strip itself: point at the copied strip instead of storing it twice.
+            let (offsets_tag, counts_tag) = if ifd.get(324).is_some() { (324, 325) } else { (273, 279) };
+            let source_offsets = ifd.uints(offsets_tag).unwrap_or_default();
+            let source_counts = ifd.uints(counts_tag).unwrap_or_default();
+            let shared = source_offsets.iter().position(|&o| o == at).filter(|&i| source_counts.get(i).is_some_and(|&c| len as u64 <= c));
+            let copied = shared.and_then(|i| node.entries.iter().find(|e| e.tag == offsets_tag).and_then(|e| e.unsigned().get(i).copied()));
+            if let Some(offset) = copied {
+                node.entries.push(if self.big { Entry::long8s(513, &[offset]) } else { Entry::longs(513, &[offset as u32]) });
+                node.entries.push(Entry::longs(514, &[len as u32]));
+            } else {
+                let blob = slice(at, len);
+                let n = blob.len() as u32;
+                place(self, node, 513, vec![blob])?;
+                node.entries.push(Entry::longs(514, &[n]));
+            }
         }
         let huffman = |o: u64| {
             let counts = slice(o, 16);

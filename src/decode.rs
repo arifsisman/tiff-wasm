@@ -459,13 +459,19 @@ impl TiffFile {
             invert(&mut samples, layout.bits, spp, layout.colors);
         }
         if layout.photometric == 6 {
-            if let Samples::U8(d) = &samples {
-                let mut rgb = Vec::with_capacity(d.len());
-                for p in d.chunks_exact(spp) {
-                    rgb.extend_from_slice(&ycbcr(&layout, p));
-                    rgb.extend_from_slice(&p[3.min(p.len())..]);
+            if let Samples::U8(d) = &mut samples {
+                if spp >= 3 && layout.jpeg() {
+                    let t = libjpeg_tables();
+                    for p in d.chunks_exact_mut(spp) {
+                        let rgb = t.rgb(p);
+                        p[..3].copy_from_slice(&rgb);
+                    }
+                } else if spp >= 3 {
+                    for p in d.chunks_exact_mut(spp) {
+                        let rgb = ycbcr(&layout, p);
+                        p[..3].copy_from_slice(&rgb);
+                    }
                 }
-                samples = Samples::U8(rgb);
             }
         }
         if layout.alpha == Alpha::Associated {
@@ -832,6 +838,40 @@ fn put(out: &mut Samples, spp: usize, rect: &Rect, c: &Chunk, x0: u32, y0: u32, 
                 v[dst..dst + src.len()].copy_from_slice(&row[src]);
             }
         }
+        Samples::U8(v) if matches!(bits, 1 | 2 | 4) && plane.is_none() && c.spp == spp => {
+            // Fast path: packed samples, unpacked a byte at a time.
+            let log = bits.trailing_zeros() as usize; // 0, 1, 2
+            let per_byte_log = 3 - log;
+            let mask = (1u8 << bits) - 1;
+            let first = (x_from - x0 as i64) as usize * spp;
+            let count = (x_to - x_from) as usize * spp;
+            for y in y_from..y_to {
+                let start = (y - y0 as i64) as usize * row_bytes;
+                let Some(row) = c.bytes.get(start..start + row_bytes) else { break };
+                let dst = ((y - ry0) as usize * width + (x_from - rx0) as usize) * spp;
+                let out = &mut v[dst..dst + count];
+                if bits == 1 && first % 8 == 0 {
+                    // Whole bytes to eight samples each.
+                    let (whole, tail) = out.split_at_mut(count & !7);
+                    for (eight, &b) in whole.chunks_exact_mut(8).zip(&row[first / 8..]) {
+                        for (j, o) in eight.iter_mut().enumerate() {
+                            *o = (b >> (7 - j)) & 1;
+                        }
+                    }
+                    let base = first + (count & !7);
+                    for (i, o) in tail.iter_mut().enumerate() {
+                        let k = base + i;
+                        *o = (row[k >> 3] >> (7 - (k & 7))) & 1;
+                    }
+                    continue;
+                }
+                for (i, o) in out.iter_mut().enumerate() {
+                    let k = first + i;
+                    let shift = 8 - (bits as usize) * ((k & ((1 << per_byte_log) - 1)) + 1);
+                    *o = (row[k >> per_byte_log] >> shift) & mask;
+                }
+            }
+        }
         Samples::U8(v) => fill!(v, |r: u64| r as u8),
         Samples::U16(v) => fill!(v, |r: u64| r as u16),
         Samples::U32(v) => fill!(v, |r: u64| r as u32),
@@ -850,15 +890,45 @@ fn undo_horizontal(c: &mut Chunk) {
     let row_bytes = c.row_bytes();
     let spp = c.spp;
     let little = c.little;
+    /// Running sums of `N` interleaved byte samples, without bounds checks in the loop.
+    fn bytes<const N: usize>(row: &mut [u8]) {
+        let Some((head, rest)) = row.split_first_chunk_mut::<N>() else { return };
+        let mut acc = *head;
+        for px in rest.chunks_exact_mut(N) {
+            for s in 0..N {
+                acc[s] = acc[s].wrapping_add(px[s]);
+                px[s] = acc[s];
+            }
+        }
+    }
     match c.bits {
         8 => {
             for row in c.bytes.chunks_exact_mut(row_bytes) {
-                for i in spp..row.len() {
-                    row[i] = row[i].wrapping_add(row[i - spp]);
+                match spp {
+                    1 => bytes::<1>(row),
+                    2 => bytes::<2>(row),
+                    3 => bytes::<3>(row),
+                    4 => bytes::<4>(row),
+                    _ => {
+                        for i in spp..row.len() {
+                            row[i] = row[i].wrapping_add(row[i - spp]);
+                        }
+                    }
                 }
             }
         }
-        16 | 32 | 64 => {
+        16 => {
+            let get = |b: &[u8]| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
+            let set = |b: &mut [u8], v: u16| b.copy_from_slice(&if little { v.to_le_bytes() } else { v.to_be_bytes() });
+            for row in c.bytes.chunks_exact_mut(row_bytes) {
+                let stride = 2 * spp;
+                for i in (stride..row.len() - row.len() % 2).step_by(2) {
+                    let v = get(&row[i..i + 2]).wrapping_add(get(&row[i - stride..i - stride + 2]));
+                    set(&mut row[i..i + 2], v);
+                }
+            }
+        }
+        32 | 64 => {
             let n = c.bits as usize / 8;
             let mask = if c.bits == 64 { u64::MAX } else { (1u64 << c.bits) - 1 };
             for row in c.bytes.chunks_exact_mut(row_bytes) {
@@ -933,9 +1003,11 @@ fn invert(s: &mut Samples, bits: u16, spp: usize, colors: usize) {
     let max = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
     macro_rules! inv {
         ($v:expr, $f:expr) => {
-            for (i, x) in $v.iter_mut().enumerate() {
-                if i % spp < colors {
-                    *x = $f(*x);
+            if colors >= spp {
+                $v.iter_mut().for_each(|x| *x = $f(*x));
+            } else {
+                for px in $v.chunks_exact_mut(spp) {
+                    px[..colors].iter_mut().for_each(|x| *x = $f(*x));
                 }
             }
         };
@@ -975,11 +1047,43 @@ fn unassociate(s: &mut Samples, spp: usize, colors: usize) {
 
 /// libtiff's YCbCr to RGB (TIFFYCbCrToRGB with the page's coefficients and ReferenceBlackWhite), or JPEG's fixed
 /// full-range BT.601 for JPEG data.
+/// libjpeg's fixed-point YCbCr -> RGB tables (jdcolor.c): how LibTIFF's JPEG codec converts.
+struct LibjpegTables {
+    cr_r: [i32; 256],
+    cb_b: [i32; 256],
+    cr_g: [i32; 256],
+    cb_g: [i32; 256],
+}
+
+impl LibjpegTables {
+    #[inline]
+    fn rgb(&self, p: &[u8]) -> [u8; 3] {
+        let (y, cb, cr) = (p[0] as i32, p[1] as usize, p[2] as usize);
+        let clamp = |v: i32| v.clamp(0, 255) as u8;
+        [clamp(y + self.cr_r[cr]), clamp(y + ((self.cb_g[cb] + self.cr_g[cr]) >> 16)), clamp(y + self.cb_b[cb])]
+    }
+}
+
+fn libjpeg_tables() -> &'static LibjpegTables {
+    static TABLES: std::sync::OnceLock<LibjpegTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        const ONE_HALF: i32 = 1 << 15;
+        let fix = |x: f64| (x * 65536.0 + 0.5) as i32;
+        let mut t = LibjpegTables { cr_r: [0; 256], cb_b: [0; 256], cr_g: [0; 256], cb_g: [0; 256] };
+        for i in 0..256 {
+            let x = i as i32 - 128;
+            t.cr_r[i] = (fix(1.40200) * x + ONE_HALF) >> 16;
+            t.cb_b[i] = (fix(1.77200) * x + ONE_HALF) >> 16;
+            t.cr_g[i] = -fix(0.71414) * x;
+            t.cb_g[i] = -fix(0.34414) * x + ONE_HALF;
+        }
+        t
+    })
+}
+
 fn ycbcr(l: &Layout, p: &[u8]) -> [u8; 3] {
     if l.jpeg() {
-        let (y, cb, cr) = (p[0] as f32, p[1] as f32 - 128.0, p[2] as f32 - 128.0);
-        let f = |v: f32| v.round().clamp(0.0, 255.0) as u8;
-        return [f(y + 1.402 * cr), f(y - 0.344_136 * cb - 0.714_136 * cr), f(y + 1.772 * cb)];
+        return libjpeg_tables().rgb(p);
     }
     let clamp = |v: f64| v.round().clamp(0.0, 255.0) as u8;
     let rb = &l.reference;
@@ -1096,6 +1200,41 @@ fn to_rgba(l: &Layout, s: &Samples, spp: usize, width: u32, height: u32) -> Resu
             return Ok(rgba);
         }
         _ => {}
+    }
+
+    // Fast paths for the common 8-bit-or-less cases.
+    if let Samples::U8(v) = s {
+        if matches!(l.photometric, 0 | 1) && spp == 1 && l.bits <= 8 {
+            let lut: Vec<[u8; 4]> = (0..256u32)
+                .map(|x| {
+                    let g = if l.bits >= 8 { x as u8 } else if x < (1 << l.bits) { scale(x, l.bits as u8) } else { 255 };
+                    let g = if l.photometric == 0 { 255 - g } else { g };
+                    [g, g, g, 255]
+                })
+                .collect();
+            for (dst, &x) in rgba.chunks_exact_mut(4).zip(v.iter()) {
+                dst.copy_from_slice(&lut[x as usize]);
+            }
+            return Ok(rgba);
+        }
+        if l.photometric == 6 && l.jpeg() && spp == 3 {
+            let t = libjpeg_tables();
+            for (dst, p) in rgba.chunks_exact_mut(4).zip(v.chunks_exact(3)) {
+                let [r, g, b] = t.rgb(p);
+                dst.copy_from_slice(&[r, g, b, 255]);
+            }
+            return Ok(rgba);
+        }
+        if l.photometric == 2 && l.bits == 8 && spp == 3 {
+            for (dst, p) in rgba.chunks_exact_mut(4).zip(v.chunks_exact(3)) {
+                dst.copy_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+            return Ok(rgba);
+        }
+        if l.photometric == 2 && l.bits == 8 && spp == 4 && alpha_at == Some(3) && l.alpha != Alpha::Associated {
+            rgba.copy_from_slice(&v[..pixels * 4]);
+            return Ok(rgba);
+        }
     }
 
     let gray16 = matches!(l.photometric, 0 | 1 | 4) && alpha_at.is_none();

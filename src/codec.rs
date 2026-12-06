@@ -33,12 +33,22 @@ impl Write for Bounded {
     }
 }
 
-pub fn lzw(input: &[u8], limit: usize) -> Vec<u8> {
-    let mut out = Bounded::new(limit);
+pub fn lzw(mut input: &[u8], limit: usize) -> Vec<u8> {
+    // Straight into the chunk's buffer. Errors (a missing end code, a broken tail) keep the output so far.
+    let mut out = vec![0u8; limit];
+    let mut written = 0;
     let mut decoder = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
-    // Errors (a missing end code, a broken tail, the size limit) keep the output so far.
-    let _ = decoder.into_stream(&mut out).decode_all(input);
-    out.out
+    while written < limit {
+        let result = decoder.decode_bytes(input, &mut out[written..]);
+        input = &input[result.consumed_in..];
+        written += result.consumed_out;
+        match result.status {
+            Ok(weezl::LzwStatus::Ok) if result.consumed_in + result.consumed_out > 0 => {}
+            _ => break,
+        }
+    }
+    out.truncate(written);
+    out
 }
 
 pub fn deflate(input: &[u8], limit: usize) -> Vec<u8> {

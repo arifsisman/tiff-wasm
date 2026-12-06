@@ -44,9 +44,23 @@ function libtiffPages(data) {
 	return pages;
 }
 
-const isLossy = (name, page) => name.includes('jpeg') || (name === 'multipage.tif' && page === 2);
+/** One page, read by a fresh tiff.js instance. */
+function libtiffPage(data, index) {
+	const tiff = new LibTiff({ buffer: data });
+	tiff.setDirectory(index);
+	const page = { width: tiff.width(), height: tiff.height(), data: new Uint8Array(tiff.readRGBAImage()) };
+	tiff.close();
+	return page;
+}
 
-function assertSameRgba(got, want, label, lossy, premultipliedReference) {
+const isLossy = (name, page) => name.includes('jpeg') || (name === 'multipage.tif' && page === 2);
+// Colour conversions where tiff.js's 2017 LibTIFF rounds differently from LibTIFF 4.7 (the Rust tests compare these
+// exactly enough with LibTIFF 4.7's own output).
+const isConverted = name => /^(cielab|logluv|ycbcr-subsampled)/.test(name);
+// tiff.js was built without LZMA and ZSTD: these fixtures are checked against LibTIFF 4.7 in the Rust tests only.
+const libtiffJsReads = name => !readTiffInfo(read(name)).some(p => p.compression === 'lzma' || p.compression === 'zstd');
+
+function assertSameRgba(got, want, label, lossy, premultipliedReference, converted) {
 	assert.equal(got.width, want.width, `${label}: width`);
 	assert.equal(got.height, want.height, `${label}: height`);
 	let data = got.data;
@@ -57,6 +71,7 @@ function assertSameRgba(got, want, label, lossy, premultipliedReference) {
 	const { max, mean } = diff(data, want.data);
 	// JPEG: tiff.js's 2017 libjpeg upsamples chroma differently from zune-jpeg; it shows on sharp colour edges.
 	if (lossy) assert.ok(mean < 1.5 && max <= 96, `${label}: JPEG differs too much (max ${max}, mean ${mean})`);
+	else if (converted) assert.ok(mean < 0.05 && max <= 16, `${label}: colour conversion differs (max ${max}, mean ${mean})`);
 	else assert.ok(max <= (premultipliedReference ? 1 : 0), `${label}: RGBA differs (max ${max}, mean ${mean})`);
 }
 
@@ -65,13 +80,14 @@ test('module is loaded by the Node entry', () => {
 });
 
 test('decode(): every page of every fixture renders like LibTIFF', () => {
-	for (const name of fixtures) {
+	for (const name of fixtures.filter(libtiffJsReads)) {
 		const want = libtiffPages(read(name));
 		const reader = openTiff(read(name));
 		assert.equal(reader.pageCount, want.length, `${name}: pages`);
 		for (const page of reader) {
-			assert.equal(page.width, want[page.index].width);
-			assertSameRgba(page.decode(), want[page.index], `${name} p${page.index}`, isLossy(name, page.index), name.startsWith('rgba8'));
+			const lossy = isLossy(name, page.index) || name.startsWith('ojpeg');
+			const got = page.decode({ orientation: 'libtiff' });
+			assertSameRgba(got, want[page.index], `${name} p${page.index}`, lossy, name.startsWith('rgba8'), isConverted(name));
 		}
 		reader.close();
 	}
@@ -92,8 +108,10 @@ test('tags and readRaster(): same values as an independent decoder; more pages d
 		const reference = referenceSamples.decode(data, { ignoreImageData: true });
 		const reader = openTiff(data);
 		for (const page of reader) {
-			const want = reference[page.index].fields;
-			assert.deepEqual([...page.tags.fields.keys()], [...want.keys()], `${name} p${page.index}: tag list`);
+			const want = new Map(reference[page.index].fields);
+			want.delete(330); // the reference reads SubIFDs apart
+			const keys = [...page.tags.fields.keys()].filter(tag => tag !== 330);
+			assert.deepEqual(keys, [...want.keys()], `${name} p${page.index}: tag list`);
 			for (const [tag, value] of want) assert.ok(sameValue(page.tags.get(tag), value), `${name} p${page.index}: tag ${tag}`);
 		}
 
@@ -174,12 +192,16 @@ test('decodeTiff: all or some pages in one call', () => {
 });
 
 test('mergeTiffs: pages untouched, readable by LibTIFF', () => {
-	const sources = fixtures.map(read);
+	const sources = fixtures.filter(libtiffJsReads).map(read);
 	const merged = mergeTiffs(sources);
 	const want = sources.flatMap(libtiffPages);
 	const got = libtiffPages(merged);
 	assert.equal(got.length, want.length);
-	got.forEach((page, i) => assert.ok(diff(page.data, want[i].data).max === 0, `merged page ${i}`));
+	got.forEach((page, i) => {
+		// tiff.js keeps old-style JPEG and YCbCr state from one directory to the next: read again on its own.
+		if (diff(page.data, want[i].data).max !== 0) page = libtiffPage(merged, i);
+		assert.ok(diff(page.data, want[i].data).max === 0, `merged page ${i}`);
+	});
 	assert.equal(countPages(merged), want.length);
 	assert.deepEqual(readTiffInfo(merged).map(p => p.pageNumber.index), want.map((_, i) => i));
 });
@@ -251,4 +273,101 @@ test('a scanned-document flow: encode pages, merge with an existing fax, read ba
 	assert.equal(reader.pageCount, 3);
 	reader[Symbol.dispose]();
 	assert.throws(() => reader.pageCount, TiffError);
+});
+
+test('decode options: regions, orientation, maxPixels', () => {
+	const reader = openTiff(read('rgb8-orientation6.tif'));
+	const page = reader.page(0);
+	const stored = page.info;
+	assert.deepEqual([page.width, page.height], [stored.height, stored.width], 'width/height are the displayed size');
+	const full = page.decode();
+	assert.deepEqual([full.width, full.height], [page.width, page.height]);
+	const libtiff = page.decode({ orientation: 'libtiff' });
+	assert.deepEqual([libtiff.width, libtiff.height], [stored.width, stored.height]);
+	assert.deepEqual(page.decode({ orientation: 'none' }).data.length, full.data.length);
+	const region = { x: 7, y: 11, width: 30, height: 20 };
+	const part = page.decode({ region });
+	assert.deepEqual([part.width, part.height], [30, 20]);
+	for (let y = 0; y < 20; y++) {
+		const want = full.data.subarray(((region.y + y) * full.width + region.x) * 4, ((region.y + y) * full.width + region.x + 30) * 4);
+		assert.deepEqual(part.data.subarray(y * 120, (y + 1) * 120), want);
+	}
+	assert.throws(() => page.decode({ region: { x: 0, y: 0, width: full.width + 1, height: 1 } }), TiffError);
+	assert.throws(() => page.decode({ orientation: 'sideways' }), TiffError);
+	reader.close();
+
+	const raster = openTiff(read('gray8-lzw.tif')).page(0);
+	const all = raster.readRaster();
+	const window = raster.readRaster({ region: { x: 3, y: 4, width: 5, height: 2 } });
+	assert.deepEqual([window.width, window.height, window.samplesPerPixel], [5, 2, 1]);
+	assert.deepEqual(Array.from(window.data.subarray(0, 5)), Array.from(all.data.subarray(4 * all.width + 3, 4 * all.width + 8)));
+
+	const small = openTiff(read('rgb8-none.tif'), { maxPixels: 1000 });
+	assert.throws(() => small.page(0).decode(), /limit/);
+	assert.equal(small.page(0).decode({ region: { x: 0, y: 0, width: 10, height: 10 } }).width, 10);
+});
+
+test('SubIFD images, Exif and GPS', () => {
+	const reader = openTiff(read('subifd.tif'));
+	const subs = reader.page(0).subPages;
+	assert.equal(subs.length, 2);
+	assert.equal(reader.page(1).subPages.length, 0);
+	assert.deepEqual([subs[0].width, subs[0].height], [102, 66]);
+	assert.equal(subs[0].info.width, 102);
+	assert.equal(subs[0].index, -1);
+	assert.equal(subs[0].decode().data.length, 102 * 66 * 4);
+	assert.equal(reader.page(0).info.subImages, 2);
+	reader.close();
+
+	const exif = openTiff(read('exif.tif')).page(0).tags;
+	assert.ok(exif.exif && exif.gps, 'Exif and GPS directories are read');
+	const merged = openTiff(mergeTiffs([read('exif.tif'), read('subifd.tif')]));
+	assert.deepEqual(merged.page(0).tags.exif.toJSON(), exif.exif.toJSON(), 'merging keeps Exif');
+	assert.deepEqual(merged.page(0).tags.gps.toJSON(), exif.gps.toJSON(), 'merging keeps GPS');
+	assert.equal(merged.page(1).subPages.length, 2, 'merging keeps SubIFDs');
+});
+
+test('writer: rasters, tags, tiles, JPEG, ZSTD, BigTIFF', () => {
+	const width = 40;
+	const height = 24;
+	const gray16 = Uint16Array.from({ length: width * height }, (_, i) => i * 67);
+	const float = Float32Array.from({ length: width * height * 3 }, (_, i) => Math.sin(i) * 1000);
+	const rgba = new Uint8Array(width * height * 4).map((_, i) => { const p = i >> 2; return [(p % width) * 6, ((p / width) | 0) * 10, 128, 255][i % 4]; });
+	const writer = new TiffWriter({ bigtiff: true });
+	writer.addRaster({ width, height, data: gray16 }, { compression: 'zstd' });
+	writer.addRaster({ width, height, data: float }, { compression: 'deflate', tileSize: 16 });
+	writer.addRaster({ width, height, data: new Uint8Array(width * height).map((_, i) => i % 4), bitsPerSample: 2, palette: new Uint8Array(12).map((_, i) => i * 20) });
+	writer.addImage({ width, height, data: rgba }, {
+		mode: 'rgb', compression: 'jpeg', quality: 80,
+		tags: { ImageDescription: 'tiff-wasm test', Software: 'tests', 65000: { type: 'double', value: [1.5, -2] }, XPosition: 2.5 },
+	});
+	const file = writer.finish();
+	writer.close();
+	assert.deepEqual(Array.from(file.subarray(0, 4)), [0x49, 0x49, 43, 0], 'BigTIFF header');
+
+	const info = readTiffInfo(file);
+	assert.deepEqual(info.map(p => p.compression), ['zstd', 'deflate', 'lzw', 'jpeg']);
+	assert.equal(info[1].tileWidth, 16);
+	assert.equal(info[3].description, 'tiff-wasm test');
+	assert.deepEqual(Array.from(info[3].tags.get(65000)), [1.5, -2]);
+	assert.equal(info[3].tags.get('XPosition'), 2.5);
+
+	const reader = openTiff(file);
+	const a = reader.page(0).readRaster();
+	assert.ok(a.data instanceof Uint16Array);
+	assert.deepEqual(a.data, gray16);
+	const b = reader.page(1).readRaster();
+	assert.ok(b.data instanceof Float32Array);
+	assert.deepEqual(b.data, float);
+	assert.equal(b.sampleFormat, 'float');
+	const c = reader.page(2).readRaster();
+	assert.equal(c.photometric, 'palette');
+	assert.equal(c.palette[3], 60);
+	const d = reader.page(3).decode();
+	assert.ok(diff(d.data, rgba).mean < 3, 'JPEG page is close to its source');
+	reader.close();
+
+	assert.throws(() => encodeTiff({ width: 2, height: 2, data: new Uint8Array(16) }, { tags: { ImageWidth: 5 } }), TiffError);
+	assert.throws(() => encodeTiff({ width: 2, height: 2, data: new Uint8Array(16) }, { tags: { NoSuchTag: 5 } }), TiffError);
+	assert.throws(() => encodeTiff({ width: 2, height: 2, data: new Uint8Array(16) }, { tileSize: 10 }), TiffError);
 });

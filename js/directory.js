@@ -88,6 +88,9 @@ export function pageInfo(tags) {
 		alpha: extra.length === 0 ? 'none' : extra[0] === 1 ? 'premultiplied' : extra[0] === 2 ? 'straight' : 'none',
 		planar: (first(tags.get(284)) ?? 1) === 2,
 		tiled: tags.has(322) && tags.has(324),
+		tileWidth: tags.has(324) ? first(tags.get(322)) : undefined,
+		tileHeight: tags.has(324) ? first(tags.get(323)) : undefined,
+		subImages: list(tags.get(330)).length,
 		orientation: first(tags.get(274)) ?? 1,
 		fillOrder: first(tags.get(266)) ?? 1,
 		predictor: first(tags.get(317)) ?? 1,
@@ -230,4 +233,10 @@ export function readDirectories(bytes, limit = Infinity) {
 	}
 	if (pages.length === 0) throw new TiffError('the TIFF file has no pages');
 	return pages;
+}
+
+/** Tags of the directory at a file offset (a SubIFD image). */
+export function readDirectoryAt(bytes, offset) {
+	const header = readHeader(bytes);
+	return readDirectory(header, offset, new Tags('tiff'), new Set([offset])).tags;
 }

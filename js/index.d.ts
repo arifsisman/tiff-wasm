@@ -71,6 +71,10 @@ export interface PageInfo {
 	alpha: 'none' | 'premultiplied' | 'straight';
 	planar: boolean;
 	tiled: boolean;
+	tileWidth: number | undefined;
+	tileHeight: number | undefined;
+	/** Number of SubIFD images (reduced resolutions, thumbnails...). */
+	subImages: number;
 	/** TIFF Orientation, 1 (top-left) to 8. */
 	orientation: number;
 	fillOrder: number;
@@ -97,13 +101,34 @@ export interface RgbaImage {
 }
 
 export type SampleArray =
-	| Uint8Array<ArrayBuffer> | Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | Int8Array<ArrayBuffer>
-	| Int16Array<ArrayBuffer> | Int32Array<ArrayBuffer> | Float32Array<ArrayBuffer> | Float64Array<ArrayBuffer>;
+	| Uint8Array<ArrayBuffer> | Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | BigUint64Array<ArrayBuffer>
+	| Int8Array<ArrayBuffer> | Int16Array<ArrayBuffer> | Int32Array<ArrayBuffer> | BigInt64Array<ArrayBuffer>
+	| Float32Array<ArrayBuffer> | Float64Array<ArrayBuffer>;
+
+/** A rectangle in pixels. */
+export interface Region {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+/**
+ * How Orientation is handled: 'apply' (default) shows the page as it should be seen; 'libtiff' renders like
+ * LibTIFF's RGBA interface and tiff.js (Orientation 5-8 flipped but not rotated); 'none' keeps the stored order.
+ */
+export type OrientationMode = 'apply' | 'libtiff' | 'none';
+
+export interface DecodeOptions {
+	/** Only this part, in displayed coordinates; only the strips/tiles it touches are decoded. */
+	region?: Region;
+	orientation?: OrientationMode;
+}
 
 /**
  * Samples for processing: chunky, one element per sample, stored row order (Orientation not applied).
- * 1, 2 and 4-bit samples get a byte each. Normalised: 0 is black (min-is-white is inverted), alpha is straight,
- * JPEG YCbCr is RGB. Palette pages give indices into `palette`.
+ * Sub-byte samples get a byte each, 16/24-bit floats become Float32Array. Normalised: 0 is black (min-is-white is
+ * inverted), alpha is straight, YCbCr is RGB. Palette pages give indices into `palette`.
  */
 export interface Raster {
 	width: number;
@@ -111,6 +136,7 @@ export interface Raster {
 	samplesPerPixel: number;
 	/** Bits per sample as stored in the file. */
 	bitsPerSample: number;
+	sampleFormat: 'uint' | 'int' | 'float' | 'unknown';
 	photometric: Photometric;
 	data: SampleArray;
 	/** Palette pages: 8-bit RGB triplets (3 bytes per entry). */
@@ -120,28 +146,39 @@ export interface Raster {
 /** One page of an open TIFF. Size, info and tags need no decoding; every decode*()/to*() call decodes. */
 export class TiffPage {
 	readonly reader: TiffReader;
-	/** 0 based. */
+	/** 0 based; -1 for a SubIFD image. */
 	readonly index: number;
+	/** Displayed width (the stored height for Orientation 5-8). */
 	readonly width: number;
+	/** Displayed height. */
 	readonly height: number;
 	readonly tags: Tags;
+	/** From the directory: `info.width` / `info.height` are the stored size. */
 	readonly info: PageInfo;
-	/** RGBA rendering (as LibTIFF's RGBA interface renders it: fax, gray, palette, CMYK, 16-bit... all become RGBA). */
-	decode(): RgbaImage;
-	toImageData(): ImageData;
+	/** SubIFD images (reduced resolutions, thumbnails...), in file order. */
+	readonly subPages: TiffPage[];
+	/** RGBA rendering: fax, gray, palette, CMYK, YCbCr, CIELab, LogLuv, 16-bit, float... all become RGBA. */
+	decode(options?: DecodeOptions): RgbaImage;
+	toImageData(options?: DecodeOptions): ImageData;
 	/** Cheap to draw and transferable from a worker to the page. */
-	toImageBitmap(): Promise<ImageBitmap>;
+	toImageBitmap(options?: DecodeOptions): Promise<ImageBitmap>;
 	/** OffscreenCanvas in a worker, HTMLCanvasElement in a page. */
-	toCanvas(): HTMLCanvasElement | OffscreenCanvas;
-	toBlob(type?: string, quality?: number): Promise<Blob>;
+	toCanvas(options?: DecodeOptions): HTMLCanvasElement | OffscreenCanvas;
+	toBlob(type?: string, quality?: number, options?: DecodeOptions): Promise<Blob>;
 	/** Needs a DOM canvas; in a worker use toBlob(). */
-	toDataURL(type?: string, quality?: number): string;
-	readRaster(): Raster;
+	toDataURL(type?: string, quality?: number, options?: DecodeOptions): string;
+	/** `region` in stored coordinates. */
+	readRaster(options?: { region?: Region }): Raster;
+}
+
+export interface OpenOptions {
+	/** Largest decode in pixels (default 2^28): a guard against files that claim huge sizes. */
+	maxPixels?: number;
 }
 
 /** An open TIFF file. The bytes are copied; close() frees everything (also `using`). */
 export class TiffReader implements Iterable<TiffPage> {
-	constructor(data: BinaryInput);
+	constructor(data: BinaryInput, options?: OpenOptions);
 	readonly pageCount: number;
 	page(index: number): TiffPage;
 	pages(): TiffPage[];
@@ -150,9 +187,9 @@ export class TiffReader implements Iterable<TiffPage> {
 	[Symbol.dispose](): void;
 }
 
-export function openTiff(data: BinaryInput): TiffReader;
+export function openTiff(data: BinaryInput, options?: OpenOptions): TiffReader;
 /** Decodes all pages, or the given 0 based indices, to RGBA. */
-export function decodeTiff(data: BinaryInput, options?: { pages?: number[] }): RgbaImage[];
+export function decodeTiff(data: BinaryInput, options?: OpenOptions & { pages?: number[]; orientation?: OrientationMode }): RgbaImage[];
 /** Info and tags of every page; no pixels decoded, no WebAssembly needed. */
 export function readTiffInfo(data: BinaryInput): Array<PageInfo & { index: number; tags: Tags }>;
 /** Number of pages; no WebAssembly needed. */
@@ -167,24 +204,67 @@ export type ImageInput =
 	| ImageBitmap
 	| HTMLImageElement;
 
-export interface EncodeOptions {
-	/** 'auto' (default) picks bilevel, gray, rgb or rgba, whichever holds the pixels exactly. */
-	mode?: 'auto' | 'bilevel' | 'gray' | 'rgb' | 'rgba';
-	/** 'auto' (default): 'ccitt-g4' for bilevel pages, 'lzw' otherwise. LZW and Deflate use the predictor. */
-	compression?: 'auto' | 'none' | 'ccitt-g4' | 'lzw' | 'deflate' | 'packbits';
-	/** Bilevel: luminance below this is black. Default 128. */
-	threshold?: number;
+export type TagTypeName =
+	| 'byte' | 'ascii' | 'short' | 'long' | 'rational' | 'sbyte' | 'undefined' | 'sshort' | 'slong' | 'srational'
+	| 'float' | 'double' | 'long8' | 'slong8';
+
+/**
+ * Extra tags, keyed by name ('ImageDescription') or number. Values: a string (ASCII), numbers (SHORT, LONG, SLONG or
+ * RATIONAL, whichever holds them), a typed array (its own type; Uint8Array is UNDEFINED), or `{ type, value }`.
+ */
+export type TagInput = Record<string, string | string[] | number | number[] | ArrayBufferView | { type: TagTypeName | number; value: string | string[] | number | number[] | bigint[] | ArrayBufferView }>;
+
+export type CompressionName = 'none' | 'ccitt-g4' | 'lzw' | 'deflate' | 'zstd' | 'packbits' | 'jpeg';
+
+interface CommonEncodeOptions {
+	/** 'jpeg' is lossy (gray and RGB only). LZW, Deflate and ZSTD use the predictor by default. */
+	compression?: 'auto' | CompressionName;
+	/** JPEG quality, 1-100. Default 90. */
+	quality?: number;
+	/** Horizontal (or floating-point) predictor for LZW, Deflate and ZSTD. Default true. */
+	predictor?: boolean;
+	/** Write tiles of this size (multiples of 16) instead of strips. */
+	tileSize?: number | { width: number; height: number };
 	/** Resolution to record, e.g. 200 or 300 for scans. Left out by default. */
 	dpi?: number;
+	/** Extra tags; tags that describe the pixel layout are refused. */
+	tags?: TagInput;
+}
+
+export interface EncodeOptions extends CommonEncodeOptions {
+	/** 'auto' (default) picks bilevel, gray, rgb or rgba, whichever holds the pixels exactly. */
+	mode?: 'auto' | 'bilevel' | 'gray' | 'rgb' | 'rgba';
+	/** Bilevel: luminance below this is black. Default 128. */
+	threshold?: number;
+}
+
+/** Samples to encode as they are: chunky, one typed-array element per sample (its type gives the format). */
+export interface RasterInput {
+	width: number;
+	height: number;
+	data: SampleArray | Uint8ClampedArray;
+	/** Default: data.length / (width * height). */
+	samplesPerPixel?: number;
+	/** Default 'min-is-black' for 1-2 samples, 'rgb' for 3-4, 'palette' when a palette is given. */
+	photometric?: 'min-is-black' | 'min-is-white' | 'rgb' | 'palette' | 'separated' | 'cmyk';
+	/** Uint8Array data only: 1, 2, 4 or 8 (default), each sample in its own byte. */
+	bitsPerSample?: number;
+	/** Palette pages: 8-bit RGB triplets, or the 16-bit ColorMap planes as a Uint16Array. */
+	palette?: Uint8Array | number[] | Uint16Array;
+	/** The samples after the colour channels. Default 'straight'. */
+	alpha?: 'straight' | 'premultiplied' | 'none';
 }
 
 /** Builds a multi-page TIFF from copied pages (lossless) and encoded images, in the order added. */
 export class TiffWriter {
-	constructor();
+	/** `bigtiff`: write a BigTIFF (64-bit offsets). */
+	constructor(options?: { bigtiff?: boolean });
 	readonly pageCount: number;
-	/** Copies pages without re-encoding: all, or the given 0 based indices in that order (repeats allowed). */
+	/** Copies pages without re-encoding (Exif, GPS and SubIFDs kept): all, or the given indices in that order. */
 	addPages(source: BinaryInput | TiffReader, pages?: number[]): this;
 	addImage(image: ImageInput, options?: EncodeOptions): this;
+	/** 16-bit, 32-bit, float, signed, palette, CMYK... samples, written without conversion. */
+	addRaster(raster: RasterInput, options?: CommonEncodeOptions): this;
 	/** The file; the writer is empty afterwards. */
 	finish(): Uint8Array<ArrayBuffer>;
 	/** The file as an image/tiff Blob. */
@@ -200,4 +280,4 @@ export function extractPages(data: BinaryInput, pages: number[]): Uint8Array<Arr
 /** One single-page file per page, untouched. */
 export function splitTiff(data: BinaryInput): Array<Uint8Array<ArrayBuffer>>;
 /** Encodes one or more images as a (multi-page) TIFF. */
-export function encodeTiff(images: ImageInput | ImageInput[], options?: EncodeOptions): Uint8Array<ArrayBuffer>;
+export function encodeTiff(images: ImageInput | ImageInput[], options?: EncodeOptions & { bigtiff?: boolean }): Uint8Array<ArrayBuffer>;

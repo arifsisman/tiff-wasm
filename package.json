@@ -1,7 +1,7 @@
 {
   "name": "tiff-wasm",
-  "version": "0.1.0",
-  "description": "Read, write, merge and split TIFF files in browsers, Web Workers and Node: Rust/WebAssembly core with CCITT G3/G4 fax, LZW, Deflate, PackBits, JPEG, palette and multi-page support.",
+  "version": "0.2.0",
+  "description": "Read, write, merge and split TIFF files in browsers, Web Workers and Node: Rust/WebAssembly core. CCITT fax, LZW, Deflate, PackBits, JPEG, old-style JPEG, ZSTD, LZMA, WebP; 1 to 64-bit, float, CIELab, LogLuv, YCbCr; tiles, regions, SubIFDs, Exif/GPS, BigTIFF.",
   "license": "MIT",
   "type": "module",
   "module": "./js/index.js",
@@ -12,7 +12,13 @@
       "node": "./js/node.js",
       "default": "./js/index.js"
     },
+    "./lite": {
+      "types": "./js/lite.d.ts",
+      "node": "./js/node-lite.js",
+      "default": "./js/lite.js"
+    },
     "./tiff_wasm_bg.wasm": "./pkg/tiff_wasm_bg.wasm",
+    "./lite/tiff_wasm_bg.wasm": "./pkg-lite/tiff_wasm_bg.wasm",
     "./package.json": "./package.json"
   },
   "files": [
@@ -21,11 +27,17 @@
     "pkg/tiff_wasm.d.ts",
     "pkg/tiff_wasm_bg.wasm",
     "pkg/tiff_wasm_bg.wasm.d.ts",
+    "pkg-lite/tiff_wasm.js",
+    "pkg-lite/tiff_wasm.d.ts",
+    "pkg-lite/tiff_wasm_bg.wasm",
+    "pkg-lite/tiff_wasm_bg.wasm.d.ts",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "sideEffects": [
-    "./js/node.js"
+    "./js/node.js",
+    "./js/node-lite.js"
   ],
   "engines": {
     "node": ">=18"
@@ -51,14 +63,23 @@
     "lzw",
     "multipage",
     "merge",
-    "encoder"
+    "encoder",
+    "zstd",
+    "lzma",
+    "webp",
+    "bigtiff",
+    "tiled",
+    "exif",
+    "geotiff"
   ],
   "scripts": {
-    "build": "wasm-pack build --release --target web --out-dir pkg --out-name tiff_wasm --no-pack",
+    "build": "npm run build:full && npm run build:lite",
     "fixtures": "node scripts/make-fixtures.mjs",
     "test": "cargo test --release && node --test tests/js/*.test.mjs && tsc -p tests/js/tsconfig.json",
     "bench": "node --expose-gc bench/node-bench.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "build:full": "wasm-pack build --release --target web --out-dir pkg --out-name tiff_wasm --no-pack",
+    "build:lite": "wasm-pack build --release --target web --out-dir pkg-lite --out-name tiff_wasm --no-pack -- --no-default-features --features jpeg,encode && node scripts/make-lite.mjs"
   },
   "devDependencies": {
     "tiff": "7.1.3",

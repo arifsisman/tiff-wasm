@@ -62,6 +62,12 @@ impl TiffDecoder {
         self.file.sub_pages(page).map_err(js)
     }
 
+    /// File offset of a page's directory (main page or SubIFD handle).
+    #[wasm_bindgen(js_name = directoryOffset)]
+    pub fn directory_offset(&mut self, page: u32) -> Result<f64, JsError> {
+        Ok(self.file.ifd(page).map_err(js)?.offset as f64)
+    }
+
     /// Stored width (from the directory only).
     #[wasm_bindgen(js_name = pageWidth)]
     pub fn page_width(&mut self, page: u32) -> Result<u32, JsError> {
