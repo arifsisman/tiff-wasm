@@ -1,6 +1,6 @@
 [package]
 name = "tiff-wasm"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Read, write, merge and split TIFF files in browsers and Node: Rust compiled to WebAssembly"
 license = "MIT"

@@ -1,6 +1,6 @@
 {
   "name": "tiff-wasm",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Read, write, merge and split TIFF files in browsers, Web Workers and Node: Rust/WebAssembly core. CCITT fax, LZW, Deflate, PackBits, JPEG, old-style JPEG, ZSTD, LZMA, WebP; 1 to 64-bit, float, CIELab, LogLuv, YCbCr; tiles, regions, SubIFDs, Exif/GPS, BigTIFF.",
   "license": "MIT",
   "type": "module",
