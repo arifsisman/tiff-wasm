@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- tiff-wasm stays an ES module package (no CommonJS build). `engines.node` is now `>=20.19`: Node 20.19+ / 22.12+
+  load it with `require()` too, and Node 18 is past end of life. The README has a "Module format" note (Jest:
+  add `tiff-wasm` to the `transformIgnorePatterns` exceptions, or use native ESM mode), and a test requires both
+  builds from a `.cjs` file.
+
 ## 0.2.0
 
 Breaking:

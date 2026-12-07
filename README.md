@@ -24,6 +24,14 @@ rasters (16-bit, float, tiled), multi-page files and BigTIFF.
 npm install tiff-wasm
 ```
 
+### Module format
+
+tiff-wasm is an ES module only; there is no CommonJS build. Use `import` (or `await import()`) in browsers, bundlers and
+Node. `require('tiff-wasm')` also works on Node 20.19+ / 22.12+, which load ES modules from `require()` (the package has
+no top-level await), so every supported Node line can use it from CommonJS code. Jest in its default CommonJS mode does
+not transform `node_modules`: add `tiff-wasm` to the `transformIgnorePatterns` exceptions, or run Jest in native ESM
+mode.
+
 ## Use
 
 ```js

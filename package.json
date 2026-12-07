@@ -40,7 +40,7 @@
     "./js/node-lite.js"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=20.19"
   },
   "repository": {
     "type": "git",
